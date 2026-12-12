@@ -258,7 +258,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			// equal-timestamp tie authority unless a competing write with a
 			// higher durable inbox rowid landed after replayAfterRowID.
 			if item.replay {
-				w.handleRecordWithOptions(ctx, item.inboxID, item.record, true, item.replayAfterRowID)
+				_, _ = w.handleRecordWithOptions(ctx, item.inboxID, item.record, true, item.replayAfterRowID)
 			}
 			w.drain(ctx)
 		}
@@ -375,8 +375,17 @@ func (w *Worker) drainWithError(ctx context.Context) error {
 			}
 			return ctx.Err()
 		}
-		if w.handleRecordWithOptions(ctx, record.InboxID, rawIngressRecord(record), false, record.RowID) {
+		recordChanged, err := w.handleRecordWithOptions(ctx, record.InboxID, rawIngressRecord(record), false, record.RowID)
+		if recordChanged {
 			changed = true
+		}
+		if err != nil {
+			// Stop at the first row whose transient retries exhausted (or ctx
+			// ended) so later rows stay pending behind it in rowid order.
+			if changed {
+				w.signalChange()
+			}
+			return err
 		}
 	}
 	if changed {
@@ -405,7 +414,8 @@ func (w *Worker) handleRecord(
 	inboxID string,
 	record bridge.RawIngressRecord,
 ) (changed bool) {
-	return w.handleRecordWithOptions(ctx, inboxID, record, false, 0)
+	changed, _ = w.handleRecordWithOptions(ctx, inboxID, record, false, 0)
+	return changed
 }
 
 func (w *Worker) handleRecordWithOptions(
@@ -414,10 +424,11 @@ func (w *Worker) handleRecordWithOptions(
 	record bridge.RawIngressRecord,
 	replay bool,
 	frameRowID int64,
-) (changed bool) {
+) (changed bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			changed = false
+			err = nil
 			w.markQuarantined(ctx, inboxID, record, fmt.Errorf(
 				"ingest frame panic: %v\n%s",
 				recovered,
@@ -428,13 +439,16 @@ func (w *Worker) handleRecordWithOptions(
 
 	// One progress record spans every retry of this frame.
 	progress := &historyFrameProgress{}
-	err := retryTransient(ctx, func() error {
-		var err error
-		changed, err = w.processRecordAttemptWithOptions(ctx, inboxID, record, progress, replay, frameRowID)
-		return err
+	err = retryTransient(ctx, func() error {
+		var attemptErr error
+		changed, attemptErr = w.processRecordAttemptWithOptions(ctx, inboxID, record, progress, replay, frameRowID)
+		return attemptErr
 	})
-	if err == nil || ctx.Err() != nil {
-		return changed
+	if err == nil {
+		return changed, nil
+	}
+	if ctx.Err() != nil {
+		return changed, ctx.Err()
 	}
 	partialChanged := changed
 	changed = false
@@ -448,13 +462,13 @@ func (w *Worker) handleRecordWithOptions(
 			Str("inbox_id", inboxID).
 			Str("codec", record.Codec).
 			Msg("Ignored stale ingest replay")
-		return false
+		return false, nil
 	}
 
 	var deterministic quarantineError
 	if errors.As(err, &deterministic) {
 		w.markQuarantined(ctx, inboxID, record, deterministic.cause)
-		return partialChanged
+		return partialChanged, nil
 	}
 
 	var exhausted transientExhaustedError
@@ -465,11 +479,11 @@ func (w *Worker) handleRecordWithOptions(
 			Str("inbox_id", inboxID).
 			Str("codec", record.Codec).
 			Msg("Ingest projection exhausted transient retries; leaving frame unprocessed")
-		return partialChanged
+		return partialChanged, err
 	}
 
 	w.markQuarantined(ctx, inboxID, record, err)
-	return partialChanged
+	return partialChanged, nil
 }
 
 func (w *Worker) markQuarantined(
@@ -1443,6 +1457,9 @@ func (w *Worker) refreshConversationWithRowID(
 		replay,
 		frameRowID,
 	)
+	if err := w.faultAt("before-conversation-upsert"); err != nil {
+		return sqlite.Conversation{}, err
+	}
 	competing, err := w.store.UpsertConversationMergingDisplayProtocolWithOutcome(
 		context.Background(),
 		conversation,

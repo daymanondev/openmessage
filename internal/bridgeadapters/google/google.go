@@ -633,10 +633,11 @@ func (r *run) handleEvent(evt any) {
 		})
 	}
 
-	// Bump the live conversation sequence and tee live conversation snapshots
-	// atomically with respect to reconcile's authoritative tie-breaking writes,
-	// so a live update arriving after reconcile's initial fetch cannot be
-	// overwritten by the older listing in either store.
+	// Record live conversation timestamps into any active per-pass reconcile
+	// watch and tee live conversation snapshots atomically with respect to
+	// reconcile's authoritative tie-breaking writes, so a live update arriving
+	// after reconcile's initial fetch cannot be overwritten by the older listing
+	// in either store.
 	recordLiveAndTee := func() {
 		if r.generation != nil && r.generation.Handler != nil {
 			r.generation.Handler.RecordLiveConversations(evt)

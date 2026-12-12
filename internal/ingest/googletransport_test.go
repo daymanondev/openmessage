@@ -516,3 +516,54 @@ func TestGoogleIncomingTransportsIgnoresFrameOrderAndDuplicates(t *testing.T) {
 		}
 	}
 }
+
+func googleConversationFrameWithTS(
+	t *testing.T,
+	receivedAt time.Time,
+	conversationID string,
+	conversationType gmproto.ConversationType,
+	lastMessageTS time.Time,
+) ingest.GoogleInboxFrame {
+	t.Helper()
+	payload, _, err := ingest.MarshalGoogleConversationFrame(&gmproto.Conversation{
+		ConversationID:       conversationID,
+		Name:                 "Thread " + conversationID,
+		Type:                 conversationType,
+		LastMessageTimestamp: lastMessageTS.UnixMicro(),
+	})
+	if err != nil {
+		t.Fatalf("MarshalGoogleConversationFrame: %v", err)
+	}
+	return ingest.GoogleInboxFrame{ReceivedAt: receivedAt, Payload: payload}
+}
+
+func TestGoogleIncomingTransportsIgnoresDelayedDuplicateConversationSnapshots(t *testing.T) {
+	t.Parallel()
+	at := transportBase
+
+	// Newer LastMessageTimestamp wins over a delayed older copy (even if received later).
+	framesNewerTS := []ingest.GoogleInboxFrame{
+		googleConversationFrameWithTS(t, at, "chat-ts", gmproto.ConversationType_SMS, at),
+		googleConversationFrameWithTS(t, at.Add(time.Minute), "chat-ts", gmproto.ConversationType_RCS, at.Add(time.Minute)),
+		googleConversationFrameWithTS(t, at.Add(2*time.Minute), "chat-ts", gmproto.ConversationType_SMS, at),
+		googleMessageFrame(t, at.Add(3*time.Minute), incoming("chat-ts", "m1", googleTypeUnset, at.Add(3*time.Minute))),
+	}
+	events, stats := ingest.GoogleIncomingTransports(framesNewerTS)
+	want := []freshness.TransportEvent{{At: at.Add(3 * time.Minute), Transport: freshness.TransportRCS}}
+	if !sameEvents(events, want) || stats.RCS != 1 || stats.SMS != 0 {
+		t.Fatalf("newer TS case: events=%+v stats=%+v, want single RCS event", events, stats)
+	}
+
+	// Equal LastMessageTimestamp: a delayed exact copy of the earlier SMS frame
+	// must not override the intervening RCS switch.
+	framesEqualTS := []ingest.GoogleInboxFrame{
+		googleConversationFrameWithTS(t, at, "chat-eq", gmproto.ConversationType_SMS, at),
+		googleConversationFrameWithTS(t, at.Add(time.Minute), "chat-eq", gmproto.ConversationType_RCS, at),
+		googleConversationFrameWithTS(t, at.Add(2*time.Minute), "chat-eq", gmproto.ConversationType_SMS, at),
+		googleMessageFrame(t, at.Add(3*time.Minute), incoming("chat-eq", "m2", googleTypeUnset, at.Add(3*time.Minute))),
+	}
+	events, stats = ingest.GoogleIncomingTransports(framesEqualTS)
+	if !sameEvents(events, want) || stats.RCS != 1 || stats.SMS != 0 {
+		t.Fatalf("equal TS duplicate case: events=%+v stats=%+v, want single RCS event", events, stats)
+	}
+}

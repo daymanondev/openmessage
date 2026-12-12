@@ -56,9 +56,11 @@ type googleFrameEnvelope struct {
 }
 
 // GoogleIngressDedupeKey is the inbox dedupe key of a Google frame: the kind,
-// the remote ID, and a short hash of the protobuf. Live frames use the kinds
-// "msg" and "conv"; history frames use "hmsg" and "hconv", so the two origins
-// never collapse onto each other's rows. If they shared a key, a fetched copy
+// the remote ID, and a short hash of the protobuf. Live message frames use
+// "msg" and history frames use "hmsg" and "hconv", so the two origins never
+// collapse onto each other's rows. Live conversation snapshots and authoritative
+// history conversation listings omit DedupeKey so every snapshot gets its own
+// durable inbox row. If live and history messages shared a key, a fetched copy
 // that reached the inbox first would swallow a later byte-identical live push:
 // the push would be replayed against an already-processed history row and
 // dropped as a stale replay (losing, say, an attachment that only the live

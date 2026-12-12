@@ -94,8 +94,9 @@ func googleMessageIsIncoming(message *gmproto.Message) bool {
 }
 
 type googleConversationTypeAt struct {
-	receivedAt time.Time
-	transport  freshness.Transport
+	receivedAt    time.Time
+	lastMessageTS int64
+	transport     freshness.Transport
 }
 
 type googleIncomingKey struct {
@@ -127,8 +128,9 @@ type googleIncoming struct {
 // per distinct incoming message, labelled SMS or RCS.
 //
 // A message is labelled by its own type (field 11) and, only when that is
-// missing, by its conversation's type (field 22) as of the newest conversation
-// frame received at or before the message (unknown if there is none).
+// missing, by its conversation's type (field 22) from the freshest non-duplicate
+// conversation frame received at or before the message (newest last-message
+// timestamp, breaking ties by receipt order; unknown if there is none).
 //
 // Each event is timed at the message's own timestamp (field 5), capped at its
 // receipt so a fast phone clock cannot hide a silence. The timestamp matters:
@@ -158,6 +160,7 @@ func GoogleIncomingTransports(frames []GoogleInboxFrame) ([]freshness.TransportE
 	})
 
 	conversationTypes := map[string][]googleConversationTypeAt{}
+	seenConversationProto := map[string]map[string]struct{}{}
 	incoming := map[googleIncomingKey][]*googleIncoming{}
 	for _, frame := range ordered {
 		var envelope googleFrameEnvelope
@@ -177,9 +180,27 @@ func GoogleIncomingTransports(frames []GoogleInboxFrame) ([]freshness.TransportE
 			if id == "" {
 				continue
 			}
+			// Live conversation snapshots are stored without a dedupe key, so a
+			// delayed exact copy can land after a newer snapshot. Ignore exact
+			// duplicate protobuf snapshots per thread in receipt order.
+			seen := seenConversationProto[id]
+			if seen == nil {
+				seen = make(map[string]struct{})
+				seenConversationProto[id] = seen
+			}
+			protoKey := string(envelope.ProtoB64)
+			if _, dup := seen[protoKey]; dup {
+				continue
+			}
+			seen[protoKey] = struct{}{}
+			var lastMessageTS int64
+			if ts := conversation.GetLastMessageTimestamp(); ts > 0 {
+				lastMessageTS = ts
+			}
 			conversationTypes[id] = append(conversationTypes[id], googleConversationTypeAt{
-				receivedAt: frame.ReceivedAt,
-				transport:  GoogleConversationTransport(conversation.GetType()),
+				receivedAt:    frame.ReceivedAt,
+				lastMessageTS: lastMessageTS,
+				transport:     GoogleConversationTransport(conversation.GetType()),
 			})
 		case googleFrameMessage:
 			var message gmproto.Message
@@ -299,17 +320,22 @@ func (m *googleIncoming) transport(conversationTypes map[string][]googleConversa
 }
 
 // conversationTransportAt returns the conversation type in force when a
-// message was received: the newest frame at or before receivedAt. With none,
-// the message stays unknown rather than borrowing a later frame: a new chat's
-// first conversation frame can say SMS for seconds before it switches to RCS.
-// history is in receipt order.
+// message was received: among non-duplicate frames at or before receivedAt, the
+// snapshot with the newest last-message timestamp (breaking ties by receipt
+// order). With none, the message stays unknown rather than borrowing a later
+// frame: a new chat's first conversation frame can say SMS for seconds before
+// it switches to RCS. history is in receipt order.
 func conversationTransportAt(history []googleConversationTypeAt, receivedAt time.Time) freshness.Transport {
 	chosen := freshness.TransportUnknown
+	var chosenTS int64 = -1
 	for _, entry := range history {
 		if entry.receivedAt.After(receivedAt) {
 			break
 		}
-		chosen = entry.transport
+		if entry.lastMessageTS >= chosenTS {
+			chosenTS = entry.lastMessageTS
+			chosen = entry.transport
+		}
 	}
 	return chosen
 }

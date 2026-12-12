@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -1765,6 +1766,9 @@ func TestGoogleReplayedLiveConversationLosesEqualTimestampTie(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Live conversation records omit DedupeKey in production; set one here to
+	// exercise the worker's keyed replay tie-authority veto path.
+	textRec.DedupeKey = "test-replay-tie-text-5000"
 	if err := sink.AppendIngress(ctx, textRec); err != nil {
 		t.Fatal(err)
 	}
@@ -1807,6 +1811,9 @@ func TestGoogleReplayedLiveConversationLosesEqualTimestampTie(t *testing.T) {
 	got, err := store.GetConversationByRemote(accountID, "conv-replay-tie")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if deduped := counters.Snapshot(accountID).Deduped; deduped != 1 {
+		t.Fatalf("deduped = %d, want 1 keyed replay", deduped)
 	}
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "RCS" || ts != 5000 {
 		t.Fatalf("protocol after replayed Text@5000 tie = (%q, %d), want (RCS, 5000)", proto, ts)
@@ -1912,6 +1919,9 @@ func TestGoogleReplayedLiveConversationKeepsTieAuthorityWhenLatest(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Give textRec an explicit key so the second Text@5000 triggers a keyed
+	// replay after RCS@5000 and keeps tie authority when it is latest.
+	textRec.DedupeKey = "test-switch-back-text-5000"
 	rcsRec, err := GoogleConversationRecord(accountID, 1, rcsConv, time.UnixMilli(5000))
 	if err != nil {
 		t.Fatal(err)
@@ -1933,6 +1943,9 @@ func TestGoogleReplayedLiveConversationKeepsTieAuthorityWhenLatest(t *testing.T)
 	got, err := store.GetConversationByRemote(accountID, "conv-switch-back")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if deduped := counters.Snapshot(accountID).Deduped; deduped != 1 {
+		t.Fatalf("deduped = %d, want 1 keyed replay", deduped)
 	}
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "Text" || ts != 5000 {
 		t.Fatalf("protocol after Text@5000 -> RCS@5000 -> Text@5000 = (%q, %d), want (Text, 5000)", proto, ts)
@@ -2224,5 +2237,144 @@ func TestGoogleReplayedTieAuthorityIgnoresRejectedOlderAndNonAuthoritativeRows(t
 	}
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "Text" || ts != 5000 {
 		t.Fatalf("protocol after rejected RCS@4000 + non-auth RCS@5000 + replayed Text@5000 = (%q, %d), want (Text, 5000)", proto, ts)
+	}
+}
+
+func TestGoogleDrainStopsOnTransientExhaustionToPreserveRowOrder(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-drain-retry-order.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := func() time.Time { return time.UnixMilli(1_800_000_000_000) }
+	counters := &Counters{}
+	messages, err := sqlite.NewMessageRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{
+			{Codec: GoogleCodec, Platform: bridge.PlatformGoogle, Decoder: NewGoogleDecoder(counters)},
+			{Codec: GoogleHistoryCodec, Platform: bridge.PlatformGoogle, History: true, Decoder: NewGoogleDecoder(counters)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	participants := []*gmproto.Participant{{
+		FullName:        "Peer Retry",
+		ID:              &gmproto.SmallInfo{Number: "+15555550137"},
+		FormattedNumber: "+1 555-555-0137",
+	}}
+	makeConv := func(typ gmproto.ConversationType) *gmproto.Conversation {
+		return &gmproto.Conversation{
+			ConversationID:       "conv-retry-order",
+			Name:                 "Peer Retry",
+			Type:                 typ,
+			LastMessageTimestamp: 5000 * 1000,
+			Participants:         participants,
+		}
+	}
+
+	seedRCS, err := GoogleConversationRecord(accountID, 1, makeConv(gmproto.ConversationType_RCS), time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, seedRCS); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	// Append a live Text@5000 snapshot followed by a newer authoritative RCS@5000
+	// listing. If the Text row exhausts transient retries, the drain must stop
+	// so the RCS listing stays pending behind it and still runs last on retry.
+	liveText, err := GoogleConversationRecord(accountID, 1, makeConv(gmproto.ConversationType_SMS), time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, liveText); err != nil {
+		t.Fatal(err)
+	}
+	authRCS, err := GoogleAuthoritativeHistoryConversationRecord(accountID, 1, makeConv(gmproto.ConversationType_RCS), time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendHistoryIngress(ctx, authRCS); err != nil {
+		t.Fatal(err)
+	}
+
+	transient := hpTransientError(t)
+	worker.fault = func(point string) error {
+		if point == "before-conversation-upsert" {
+			return transient
+		}
+		return nil
+	}
+	err = worker.drainWithError(ctx)
+	var exhausted transientExhaustedError
+	if !errors.As(err, &exhausted) {
+		t.Fatalf("drainWithError() = %v, want transientExhaustedError", err)
+	}
+	pending, err := messages.Unprocessed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("unprocessed rows after transient exhaustion = %d, want 2 (listing left behind failed Text row)", len(pending))
+	}
+
+	worker.fault = nil
+	if err := worker.drainWithError(ctx); err != nil {
+		t.Fatalf("retry drainWithError(): %v", err)
+	}
+	pending, err = messages.Unprocessed(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("unprocessed rows after retry = %d, want 0", len(pending))
+	}
+	got, err := store.GetConversationByRemote(accountID, "conv-retry-order")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "RCS" || ts != 5000 {
+		t.Fatalf("protocol after retry drain = (%q, %d), want (RCS, 5000)", proto, ts)
 	}
 }

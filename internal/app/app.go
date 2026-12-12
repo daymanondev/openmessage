@@ -857,8 +857,9 @@ func (a *App) currentGoogleGeneration() *GoogleGeneration {
 	return gen
 }
 
-// WithLiveConversationApply serializes live conversation sequence recording and
-// ingress/store writes with reconcile's authoritative tie-breaking writes.
+// WithLiveConversationApply serializes per-pass live conversation watch
+// recording and ingress/store writes with reconcile's authoritative
+// tie-breaking writes.
 func (a *App) WithLiveConversationApply(fn func()) {
 	if fn == nil {
 		return
