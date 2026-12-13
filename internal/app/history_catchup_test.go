@@ -3023,3 +3023,88 @@ func TestReconcilePreFetchMarkWith65FallingPostFetchPushesDoesNotFakeChange(t *t
 		t.Fatalf("v2 conv2 after pre-fetch mark + 65 falling pushes = (%q, %v), want Text", v2Conv2, err)
 	}
 }
+
+func TestReconcileWatchOpenAtomicWithLiveConversationPush(t *testing.T) {
+	v2 := hcdNewV2(t)
+
+	const convID = "conv-watch-atomic"
+	makeConv := func(typ gmproto.ConversationType) *gmproto.Conversation {
+		return &gmproto.Conversation{
+			ConversationID:       convID,
+			Name:                 "Peer Atomic",
+			Type:                 typ,
+			LastMessageTimestamp: 5000 * 1000,
+			Participants: []*gmproto.Participant{{
+				FullName:        "Peer Atomic",
+				ID:              &gmproto.SmallInfo{Number: "+15555550199"},
+				FormattedNumber: "+15555550199",
+			}},
+		}
+	}
+
+	mock := &mockGMClient{
+		conversations: map[gmproto.ListConversationsRequest_Folder][][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{makeConv(gmproto.ConversationType_RCS)}},
+		},
+		fetchCalls: map[string]int{},
+	}
+	ingress := &hcdIngress{sink: v2.sink}
+	a, _, _ := hcdNewApp(t, mock, ingress)
+
+	var recordCalls int
+	var recordMu sync.Mutex
+	reconcileStarted := make(chan struct{})
+	reconcileDone := make(chan struct{})
+
+	liveHandler := &client.EventHandler{
+		Store:  a.Store,
+		Logger: zerolog.Nop(),
+		OnLiveConversation: func(id string, ts int64) {
+			recordMu.Lock()
+			recordCalls++
+			recordMu.Unlock()
+			a.recordLiveConversation(id, ts)
+		},
+		WithLiveConversationWrite: a.WithLiveConversationApply,
+	}
+
+	oldText := makeConv(gmproto.ConversationType_SMS)
+	a.WithLiveConversationApply(func() {
+		liveHandler.RecordLiveConversations(oldText)
+		rec, err := ingest.GoogleConversationRecord(hcdAccountID, hcdGeneration, oldText, time.UnixMilli(5000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := v2.sink.AppendIngress(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+		// Start reconcile right between v2 append and legacy write; opening the
+		// watch must block until this entire live push finishes so the push is
+		// neither recorded into the watch nor executed after it opens.
+		go func() {
+			defer close(reconcileDone)
+			close(reconcileStarted)
+			a.reconcileRecentConversations("listen_recovered")
+		}()
+		<-reconcileStarted
+		time.Sleep(10 * time.Millisecond)
+		liveHandler.HandleRecordedLiveConversation(oldText)
+	})
+	<-reconcileDone
+	v2.drain(t)
+
+	recordMu.Lock()
+	gotCalls := recordCalls
+	recordMu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("OnLiveConversation calls = %d, want 1", gotCalls)
+	}
+	legacyGot, err := a.Store.GetConversation(convID)
+	if err != nil || legacyGot.DisplayProtocol != "RCS" || legacyGot.DisplayProtocolTS != 5000 {
+		t.Fatalf("legacy conv after atomic watch open = (%+v, %v), want RCS@5000", legacyGot, err)
+	}
+	v2Got, err := sqliteV2Proto(v2.store, convID)
+	if err != nil || v2Got != "RCS" {
+		t.Fatalf("v2 conv after atomic watch open = (%q, %v), want RCS", v2Got, err)
+	}
+}

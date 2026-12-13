@@ -79,6 +79,7 @@ func TestOpenInitializesBlankDatabase(t *testing.T) {
 		"devices",
 		"identities",
 		"inbox",
+		"inbox_first_seen",
 		"message_attachments",
 		"messages",
 		"outbox",

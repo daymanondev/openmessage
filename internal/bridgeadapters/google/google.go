@@ -634,22 +634,24 @@ func (r *run) handleEvent(evt any) {
 	}
 
 	// Record live conversation timestamps into any active per-pass reconcile
-	// watch and tee live conversation snapshots atomically with respect to
-	// reconcile's authoritative tie-breaking writes, so a live update arriving
-	// after reconcile's initial fetch cannot be overwritten by the older listing
-	// in either store.
-	recordLiveAndTee := func() {
-		if r.generation != nil && r.generation.Handler != nil {
-			r.generation.Handler.RecordLiveConversations(evt)
-		}
-		r.teeIngress(evt, eventAt)
-	}
+	// watch, tee live conversation snapshots to v2, and write them to the legacy
+	// store all under one lock with opening new reconcile watches, so each push
+	// or ClientReady is recorded once and a reconcile cannot open a watch in
+	// between.
 	if r.adapter != nil && r.adapter.host != nil && isLiveConversationEvent(evt) {
-		r.adapter.host.WithLiveConversationApply(recordLiveAndTee)
+		r.adapter.host.WithLiveConversationApply(func() {
+			if r.generation != nil && r.generation.Handler != nil {
+				r.generation.Handler.RecordLiveConversations(evt)
+			}
+			r.teeIngress(evt, eventAt)
+			if r.generation != nil && r.generation.Handler != nil {
+				r.generation.Handler.HandleRecordedLiveConversation(evt)
+			}
+		})
 	} else {
-		recordLiveAndTee()
+		r.teeIngress(evt, eventAt)
+		r.generation.Handler.Handle(evt)
 	}
-	r.generation.Handler.Handle(evt)
 	if failure, terminal := r.classifyEvent(evt); terminal {
 		if failure.Class == bridge.FailureCredentialsExpired ||
 			failure.Class == bridge.FailureUpgradeRequired {

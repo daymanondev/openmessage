@@ -418,7 +418,7 @@ func TestGoogleFrameDedupeAndContentHash(t *testing.T) {
 	})
 	harness.appendRecord(t, first)
 	harness.waitFor(t, "exact replay dedupe", func(snapshot CounterSnapshot) bool {
-		return snapshot.Deduped == 1
+		return snapshot.Deduped == 1 && snapshot.Projected >= 2
 	})
 	if got := harness.countInboxRows(t); got != 1 {
 		t.Fatalf("inbox rows after exact replay = %d, want one", got)

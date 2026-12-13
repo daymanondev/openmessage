@@ -858,7 +858,7 @@ func (a *App) currentGoogleGeneration() *GoogleGeneration {
 }
 
 // WithLiveConversationApply serializes per-pass live conversation watch
-// recording and ingress/store writes with reconcile's authoritative
+// creation/recording and ingress/store writes with reconcile's authoritative
 // tie-breaking writes.
 func (a *App) WithLiveConversationApply(fn func()) {
 	if fn == nil {
@@ -883,6 +883,8 @@ func (a *App) beginLiveConversationWatch() uint64 {
 	if a == nil {
 		return 0
 	}
+	a.liveConvApplyMu.Lock()
+	defer a.liveConvApplyMu.Unlock()
 	a.liveConvMu.Lock()
 	a.liveConvWatchID++
 	watchID := a.liveConvWatchID

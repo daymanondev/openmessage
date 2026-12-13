@@ -97,13 +97,16 @@ func TestRunServeRefusesHeldInstanceLockBeforeOpeningStores(t *testing.T) {
 				if err := store.Close(); err != nil {
 					t.Fatal(err)
 				}
-				// Undo the v13 edit-window/migrated-status, v12 caption-echo, and
-				// v11 index migrations so this store can be upgraded from v10.
+				// Undo the v14 inbox-first-seen, v13 edit-window/migrated-status,
+				// v12 caption-echo, and v11 index migrations so this store can be
+				// upgraded from v10.
 				database, err := sql.Open("sqlite", storePath)
 				if err != nil {
 					t.Fatal(err)
 				}
 				_, err = database.Exec(`
+					DROP TRIGGER inbox_first_seen_ai;
+					DROP TABLE inbox_first_seen;
 					ALTER TABLE outbox DROP COLUMN confirmed_at_ms;
 					ALTER TABLE messages DROP COLUMN legacy_send_status;
 					DROP INDEX outbox_caption_remote_idx;

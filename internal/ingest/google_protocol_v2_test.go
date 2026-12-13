@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 
 	"github.com/maxghenis/openmessage/internal/bridge"
+	"github.com/maxghenis/openmessage/internal/messaging"
+	"github.com/maxghenis/openmessage/internal/storage/blob"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
 	"github.com/maxghenis/openmessage/internal/v2keys"
 )
@@ -2376,5 +2379,494 @@ func TestGoogleDrainStopsOnTransientExhaustionToPreserveRowOrder(t *testing.T) {
 	}
 	if proto, ts := sqlite.ParseConversationDisplayProtocol(got.MetadataJSON); proto != "RCS" || ts != 5000 {
 		t.Fatalf("protocol after retry drain = (%q, %d), want (RCS, 5000)", proto, ts)
+	}
+}
+
+type recordingPrivateSendSender struct {
+	clock    *googleEchoClock
+	requests []bridge.TextRequest
+}
+
+func (s *recordingPrivateSendSender) SendText(_ context.Context, req bridge.TextRequest) (bridge.SendResult, error) {
+	s.requests = append(s.requests, req)
+	return bridge.SendResult{
+		RemoteMessageID: req.RequestID,
+		AcceptedAt:      s.clock.Now(),
+		EchoExpected:    true,
+	}, nil
+}
+
+func TestGoogleReplayWaitsForPendingDrainBeforeScheduledPrivateSend(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-replay-after-drain.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	baseTime := time.UnixMilli(1_800_000_000_000)
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: baseTime.UnixMilli(),
+		UpdatedAtMS: baseTime.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock := &googleEchoClock{now: baseTime}
+	blobs, err := blob.New(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := &recordingPrivateSendSender{clock: clock}
+	service, err := messaging.NewMessageService(
+		store,
+		&googleEchoRegistry{sender: sender},
+		blobs,
+		clock,
+		&googleEchoIDs{prefix: "sched"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	messages, err := sqlite.NewMessageRepository(store, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters := &Counters{}
+	worker, err := NewWorker(WorkerConfig{
+		Store:        store,
+		Messages:     messages,
+		Reactions:    reactions,
+		EchoObserver: service,
+		Counters:     counters,
+		Logger:       zerolog.Nop(),
+		Now:          clock.Now,
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewSink(SinkConfig{
+		Messages: messages,
+		Worker:   worker,
+		Counters: counters,
+		IDs:      &googleEchoIDs{prefix: "inbox"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	alicePhoneConv := &gmproto.Conversation{
+		ConversationID:       "alice-1on1",
+		Name:                 "Alice",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 4000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Alice",
+			ID:              &gmproto.SmallInfo{Number: "+15555550141"},
+			FormattedNumber: "+1 555-555-0141",
+		}},
+	}
+	aliceSeed, err := GoogleConversationRecord(accountID, 1, alicePhoneConv, time.UnixMilli(4000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.AppendIngress(ctx, aliceSeed); err != nil {
+		t.Fatal(err)
+	}
+	worker.drain(ctx)
+
+	aliceConv, err := store.GetConversationByRemote(accountID, "alice-1on1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.SendText(ctx, messaging.SendTextCommand{
+		CommonCommand: messaging.CommonCommand{
+			AccountID:      accountID,
+			ConversationID: aliceConv.ConversationID,
+			IdempotencyKey: "sched-private-alice",
+			NotBefore:      baseTime.Add(time.Minute),
+		},
+		Body: "private message only for Alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash leaving three pending rows in durable rowid order:
+	// 1) unrelated snapshot, 2) snapshot of Alice's new group, 3) message to that
+	// group from Alice's number.
+	unrelatedRec, err := GoogleConversationRecord(accountID, 1, &gmproto.Conversation{
+		ConversationID:       "unrelated-1",
+		Name:                 "Unrelated",
+		Type:                 gmproto.ConversationType_SMS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "Unrelated",
+			ID:              &gmproto.SmallInfo{Number: "+15555550142"},
+			FormattedNumber: "+1 555-555-0142",
+		}},
+	}, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupPhoneConv := &gmproto.Conversation{
+		ConversationID:       "grp-alice-bob",
+		Name:                 "Alice & Bob",
+		IsGroupChat:          true,
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 6000 * 1000,
+		Participants: []*gmproto.Participant{
+			{
+				FullName:        "Alice",
+				ID:              &gmproto.SmallInfo{Number: "+15555550141"},
+				FormattedNumber: "+1 555-555-0141",
+			},
+			{
+				FullName:        "Bob",
+				ID:              &gmproto.SmallInfo{Number: "+15555550143"},
+				FormattedNumber: "+1 555-555-0143",
+			},
+		},
+	}
+	groupSnapRec, err := GoogleConversationRecord(accountID, 1, groupPhoneConv, time.UnixMilli(6000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupMsgRec, err := GoogleMessageRecord(accountID, 1, &libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "msg-grp-1",
+			ConversationID: "grp-alice-bob",
+			Timestamp:      7000 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			SenderParticipant: &gmproto.Participant{
+				FullName:        "Alice",
+				ID:              &gmproto.SmallInfo{Number: "+15555550141"},
+				FormattedNumber: "+1 555-555-0141",
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "hello group"},
+				},
+			}},
+		},
+	}, time.UnixMilli(7000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, rec := range []bridge.RawIngressRecord{unrelatedRec, groupSnapRec, groupMsgRec} {
+		if _, err := messages.AppendInbox(ctx, sqlite.InboxRecord{
+			InboxID:      fmt.Sprintf("crash-pending-%d", i+1),
+			AccountID:    rec.AccountID,
+			Generation:   int64(rec.Generation),
+			DedupeKey:    rec.DedupeKey,
+			Codec:        rec.Codec,
+			CodecVersion: int64(rec.CodecVersion),
+			Payload:      rec.Payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	transient := hpTransientError(t)
+	var blockUpsert atomic.Bool
+	blockUpsert.Store(true)
+	var faultHits atomic.Int64
+	worker.fault = func(point string) error {
+		if point == "before-conversation-upsert" && blockUpsert.Load() {
+			faultHits.Add(1)
+			return transient
+		}
+		return nil
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runErr := make(chan error, 1)
+	go func() { runErr <- worker.Run(runCtx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-runErr:
+			if err != nil {
+				t.Errorf("worker.Run: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("worker.Run did not exit")
+		}
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for faultHits.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for startup drain to hit transient fault")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Google redelivers the group message while Row 1 is still failing transiently.
+	// Run must drain pending rows before any replay and skip this replay while
+	// its original row remains unprocessed behind Row 1.
+	if err := sink.AppendIngress(ctx, groupMsgRec); err != nil {
+		t.Fatal(err)
+	}
+	for counters.Snapshot(accountID).Deduped < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for deduped replay")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Let Run process the work item while the transient fault is still active.
+	hitsBefore := faultHits.Load()
+	for faultHits.Load() == hitsBefore {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Run to attempt drain on replay notification")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	stillAlice, err := store.GetConversation(aliceConv.ConversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillAlice.Kind != sqlite.ConversationKindDirect || stillAlice.RemoteConversationID != "alice-1on1" {
+		t.Fatalf("Alice thread mutated during blocked replay: %+v", stillAlice)
+	}
+
+	// Clear the fault with NO new notification; Run's backoff retry drains all
+	// three rows in durable rowid order (snapshot before message).
+	blockUpsert.Store(false)
+	for {
+		pending, pendingErr := messages.Unprocessed(ctx)
+		if pendingErr == nil && len(pending) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for backoff retry drain (pending=%d err=%v)", len(pending), pendingErr)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	afterAlice, err := store.GetConversation(aliceConv.ConversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterAlice.Kind != sqlite.ConversationKindDirect || afterAlice.RemoteConversationID != "alice-1on1" {
+		t.Fatalf("Alice thread after drain = %+v, want direct on alice-1on1", afterAlice)
+	}
+	alicePeers, err := store.ListConversationPeerIdentities(accountID, aliceConv.ConversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(alicePeers) != 1 || alicePeers[0].CanonicalValue != "+15555550141" {
+		t.Fatalf("Alice thread peers = %+v, want sole recipient +15555550141", alicePeers)
+	}
+
+	groupConv, err := store.GetConversationByRemote(accountID, "grp-alice-bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if groupConv.ConversationID == aliceConv.ConversationID || groupConv.Kind != sqlite.ConversationKindGroup {
+		t.Fatalf("group thread = %+v, want separate group from Alice (%s)", groupConv, aliceConv.ConversationID)
+	}
+
+	// Dispatch the scheduled send for Alice and verify it targets Alice's
+	// private thread (and fails the target check against the group).
+	clock.Set(baseTime.Add(2 * time.Minute))
+	dispatched, err := service.DispatchDue(ctx, 10)
+	if err != nil || dispatched != 1 {
+		t.Fatalf("DispatchDue() = (%d, %v), want (1, nil)", dispatched, err)
+	}
+	if len(sender.requests) != 1 {
+		t.Fatalf("sent requests = %d, want 1", len(sender.requests))
+	}
+	sentRef := sender.requests[0].Conversation
+	if sentRef.RemoteID != "alice-1on1" || sentRef.Kind != "direct" ||
+		len(sentRef.Peers) != 1 || sentRef.Peers[0].Canonical != "+15555550141" {
+		t.Fatalf("scheduled send targeted %+v, want direct alice-1on1 (+15555550141)", sentRef)
+	}
+	if check := CheckGoogleSendTarget(accountID, sentRef, alicePhoneConv); check.Contradicts {
+		t.Fatalf("CheckGoogleSendTarget(alice) = %+v, want Contradicts=false", check)
+	}
+	if check := CheckGoogleSendTarget(accountID, sentRef, groupPhoneConv); !check.Contradicts {
+		t.Fatalf("CheckGoogleSendTarget(group) = %+v, want Contradicts=true", check)
+	}
+}
+
+func TestGoogleStartupDrainExhaustionRetriesWithoutNewNotification(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "v2-startup-retry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const accountID = "google-primary"
+	if err := store.UpsertAccount(sqlite.Account{
+		AccountID:   accountID,
+		BridgeKey:   "google_messages",
+		DisplayName: "Google Messages",
+		Mode:        sqlite.AccountModeLive,
+		Enabled:     true,
+		ConfigJSON:  "{}",
+		CreatedAtMS: 1000,
+		UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := func() time.Time { return time.UnixMilli(1_800_000_000_000) }
+	counters := &Counters{}
+	messages, err := sqlite.NewMessageRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reactions, err := sqlite.NewReactionRepository(store, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		Messages:  messages,
+		Reactions: reactions,
+		Counters:  counters,
+		Logger:    zerolog.Nop(),
+		Decoders: []DecoderRegistration{{
+			Codec:    GoogleCodec,
+			Platform: bridge.PlatformGoogle,
+			Decoder:  NewGoogleDecoder(counters),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstRec, err := GoogleConversationRecord(accountID, 1, &gmproto.Conversation{
+		ConversationID:       "conv-stuck-first",
+		Name:                 "First Stuck",
+		Type:                 gmproto.ConversationType_RCS,
+		LastMessageTimestamp: 5000 * 1000,
+		Participants: []*gmproto.Participant{{
+			FullName:        "First",
+			ID:              &gmproto.SmallInfo{Number: "+15555550151"},
+			FormattedNumber: "+1 555-555-0151",
+		}},
+	}, time.UnixMilli(5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	laterMsgRec, err := GoogleMessageRecord(accountID, 1, &libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "msg-stranded-later",
+			ConversationID: "conv-later-thread",
+			Timestamp:      6000 * 1000,
+			Type:           4,
+			MessageStatus:  &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+			SenderParticipant: &gmproto.Participant{
+				FullName:        "Later Sender",
+				ID:              &gmproto.SmallInfo{Number: "+15555550152"},
+				FormattedNumber: "+1 555-555-0152",
+			},
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{
+					MessageContent: &gmproto.MessageContent{Content: "hello after transient"},
+				},
+			}},
+		},
+	}, time.UnixMilli(6000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, rec := range []bridge.RawIngressRecord{firstRec, laterMsgRec} {
+		if _, err := messages.AppendInbox(ctx, sqlite.InboxRecord{
+			InboxID:      fmt.Sprintf("startup-pending-%d", i+1),
+			AccountID:    rec.AccountID,
+			Generation:   int64(rec.Generation),
+			DedupeKey:    rec.DedupeKey,
+			Codec:        rec.Codec,
+			CodecVersion: int64(rec.CodecVersion),
+			Payload:      rec.Payload,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	transient := hpTransientError(t)
+	var blockUpsert atomic.Bool
+	blockUpsert.Store(true)
+	var faultHits atomic.Int64
+	worker.fault = func(point string) error {
+		if point == "before-conversation-upsert" && blockUpsert.Load() {
+			faultHits.Add(1)
+			return transient
+		}
+		return nil
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runErr := make(chan error, 1)
+	go func() { runErr <- worker.Run(runCtx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for faultHits.Load() <= int64(maxTransientRetries) {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("timed out waiting for startup drain to exhaust retries")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Row 2 is still stranded behind Row 1; clear the fault without sending any
+	// new notification or Sync and verify Run recovers via its scheduled backoff retry.
+	blockUpsert.Store(false)
+	for {
+		pending, pendingErr := messages.Unprocessed(ctx)
+		if pendingErr == nil && len(pending) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("timed out waiting for Run retry without notification (pending=%d err=%v)", len(pending), pendingErr)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	laterConv, err := store.GetConversationByRemote(accountID, "conv-later-thread")
+	if err != nil {
+		cancel()
+		t.Fatalf("GetConversationByRemote(conv-later-thread): %v", err)
+	}
+	if _, err := messages.GetMessageByRemote(ctx, accountID, laterConv.ConversationID, "msg-stranded-later"); err != nil {
+		cancel()
+		t.Fatalf("GetMessageByRemote(msg-stranded-later): %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("worker.Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker.Run did not exit on context cancel")
 	}
 }

@@ -12,16 +12,21 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/maxghenis/openmessage/internal/bridge"
 	"github.com/maxghenis/openmessage/internal/client"
 	"github.com/maxghenis/openmessage/internal/freshness"
 	"github.com/maxghenis/openmessage/internal/storage/sqlite"
+	"github.com/maxghenis/openmessage/internal/v2keys"
 )
 
 // GoogleInboxFrame is one durable Google inbox row as the SMS-path check
-// reads it: the v1 envelope payload and when the adapter received it.
+// reads it: the v1 envelope payload, when the adapter received it, and whether
+// an identical payload had already been observed before the read window's
+// cutoff.
 type GoogleInboxFrame struct {
 	ReceivedAt time.Time
 	Payload    []byte
+	PriorSeen  bool
 }
 
 // GoogleTransportStats counts what GoogleIncomingTransports saw, so a reader
@@ -97,6 +102,8 @@ type googleConversationTypeAt struct {
 	receivedAt    time.Time
 	lastMessageTS int64
 	transport     freshness.Transport
+	direct        bool
+	peers         []sqlite.Identity
 }
 
 type googleIncomingKey struct {
@@ -181,8 +188,11 @@ func GoogleIncomingTransports(frames []GoogleInboxFrame) ([]freshness.TransportE
 				continue
 			}
 			// Live conversation snapshots are stored without a dedupe key, so a
-			// delayed exact copy can land after a newer snapshot. Ignore exact
-			// duplicate protobuf snapshots per thread in receipt order.
+			// delayed exact copy can land after a newer snapshot (or even after
+			// the 42-day cutoff when the original landed before it). Ignore exact
+			// duplicate protobuf snapshots per thread in receipt order, and drop
+			// any snapshot whose identical payload was already seen before the
+			// read window's cutoff.
 			seen := seenConversationProto[id]
 			if seen == nil {
 				seen = make(map[string]struct{})
@@ -193,14 +203,20 @@ func GoogleIncomingTransports(frames []GoogleInboxFrame) ([]freshness.TransportE
 				continue
 			}
 			seen[protoKey] = struct{}{}
+			if frame.PriorSeen {
+				continue
+			}
 			var lastMessageTS int64
 			if ts := conversation.GetLastMessageTimestamp(); ts > 0 {
 				lastMessageTS = ts
 			}
+			direct, peers := googleConversationRoster(&conversation)
 			conversationTypes[id] = append(conversationTypes[id], googleConversationTypeAt{
 				receivedAt:    frame.ReceivedAt,
 				lastMessageTS: lastMessageTS,
 				transport:     GoogleConversationTransport(conversation.GetType()),
+				direct:        direct,
+				peers:         peers,
 			})
 		case googleFrameMessage:
 			var message gmproto.Message
@@ -319,18 +335,63 @@ func (m *googleIncoming) transport(conversationTypes map[string][]googleConversa
 	return conversationTransportAt(conversationTypes[m.key.conversationID], m.receivedAt)
 }
 
+func googleConversationRoster(conversation *gmproto.Conversation) (direct bool, peers []sqlite.Identity) {
+	direct = !conversation.GetIsGroupChat()
+	participants := conversation.GetParticipants()
+	peers = make([]sqlite.Identity, 0, len(participants))
+	seen := make(map[string]struct{}, len(participants))
+	for _, participant := range participants {
+		if participant == nil || participant.GetIsMe() {
+			continue
+		}
+		number := ""
+		if id := participant.GetID(); id != nil {
+			number = id.GetNumber()
+		}
+		if number == "" {
+			number = participant.GetFormattedNumber()
+		}
+		key, err := v2keys.IdentityKey("", string(bridge.PlatformGoogle), number)
+		if err != nil {
+			continue
+		}
+		id := key.Kind + "\x1f" + key.Canonical
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		peers = append(peers, sqlite.Identity{IdentityID: id})
+	}
+	return direct, peers
+}
+
 // conversationTransportAt returns the conversation type in force when a
 // message was received: among non-duplicate frames at or before receivedAt, the
 // snapshot with the newest last-message timestamp (breaking ties by receipt
-// order). With none, the message stays unknown rather than borrowing a later
-// frame: a new chat's first conversation frame can say SMS for seconds before
-// it switches to RCS. history is in receipt order.
+// order). When a snapshot's roster names different people (such as remote ID
+// reuse after a phone swap), the ranking resets so an older thread's newer
+// timestamp cannot override the new thread's snapshot. With none, the message
+// stays unknown rather than borrowing a later frame: a new chat's first
+// conversation frame can say SMS for seconds before it switches to RCS. history
+// is in receipt order.
 func conversationTransportAt(history []googleConversationTypeAt, receivedAt time.Time) freshness.Transport {
 	chosen := freshness.TransportUnknown
 	var chosenTS int64 = -1
+	var currentDirect bool
+	var currentPeers []sqlite.Identity
 	for _, entry := range history {
 		if entry.receivedAt.After(receivedAt) {
 			break
+		}
+		if len(entry.peers) > 0 {
+			if len(currentPeers) > 0 && (entry.direct != currentDirect || !rostersConsistent(entry.direct, entry.peers, currentPeers)) {
+				// Phone swap / ID-space reuse: the snapshot's roster names
+				// different people, so reset the prior thread's ranking.
+				chosen = freshness.TransportUnknown
+				chosenTS = -1
+			}
+			currentDirect = entry.direct
+			currentPeers = entry.peers
 		}
 		if entry.lastMessageTS >= chosenTS {
 			chosenTS = entry.lastMessageTS
@@ -366,6 +427,10 @@ type GoogleInboxReader interface {
 	ListInboxByCodecSince(ctx context.Context, codec string, sinceMS int64) ([]sqlite.InboxRecord, error)
 }
 
+type googleInboxFirstSeenReader interface {
+	ListInboxByCodecWithFirstSeenSince(ctx context.Context, codec string, sinceMS int64) ([]sqlite.InboxRecordWithFirstSeen, error)
+}
+
 // GoogleIncomingTransportsSince classifies the Google inbox frames received at
 // or after since. It reads the inbox, not the projected messages, because
 // only the raw protobuf still says whether a message travelled as SMS or RCS.
@@ -378,19 +443,39 @@ func GoogleIncomingTransportsSince(
 	if store == nil {
 		return nil, GoogleTransportStats{}, fmt.Errorf("load Google transports: store is nil")
 	}
-	records, err := store.ListInboxByCodecSince(ctx, GoogleCodec, since.UnixMilli())
-	if err != nil {
-		return nil, GoogleTransportStats{}, fmt.Errorf("load Google transports: %w", err)
-	}
-	frames := make([]GoogleInboxFrame, 0, len(records))
-	for _, record := range records {
-		if record.CodecVersion != int64(GoogleCodecVersion) {
-			continue
+	sinceMS := since.UnixMilli()
+	var frames []GoogleInboxFrame
+	if withFirstSeen, ok := store.(googleInboxFirstSeenReader); ok {
+		records, err := withFirstSeen.ListInboxByCodecWithFirstSeenSince(ctx, GoogleCodec, sinceMS)
+		if err != nil {
+			return nil, GoogleTransportStats{}, fmt.Errorf("load Google transports: %w", err)
 		}
-		frames = append(frames, GoogleInboxFrame{
-			ReceivedAt: time.UnixMilli(record.ReceivedAtMS),
-			Payload:    record.Payload,
-		})
+		frames = make([]GoogleInboxFrame, 0, len(records))
+		for _, record := range records {
+			if record.CodecVersion != int64(GoogleCodecVersion) {
+				continue
+			}
+			frames = append(frames, GoogleInboxFrame{
+				ReceivedAt: time.UnixMilli(record.ReceivedAtMS),
+				Payload:    record.Payload,
+				PriorSeen:  record.FirstSeenAtMS > 0 && record.FirstSeenAtMS < sinceMS,
+			})
+		}
+	} else {
+		records, err := store.ListInboxByCodecSince(ctx, GoogleCodec, sinceMS)
+		if err != nil {
+			return nil, GoogleTransportStats{}, fmt.Errorf("load Google transports: %w", err)
+		}
+		frames = make([]GoogleInboxFrame, 0, len(records))
+		for _, record := range records {
+			if record.CodecVersion != int64(GoogleCodecVersion) {
+				continue
+			}
+			frames = append(frames, GoogleInboxFrame{
+				ReceivedAt: time.UnixMilli(record.ReceivedAtMS),
+				Payload:    record.Payload,
+			})
+		}
 	}
 	events, stats := GoogleIncomingTransports(frames)
 	return events, stats, nil

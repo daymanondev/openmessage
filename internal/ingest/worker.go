@@ -212,6 +212,11 @@ func NewWorker(config WorkerConfig) (*Worker, error) {
 // Counters returns the worker's shared per-account counter set.
 func (w *Worker) Counters() *Counters { return w.counters }
 
+const (
+	drainRetryInitialBackoff = 25 * time.Millisecond
+	drainRetryMaxBackoff     = 5 * time.Second
+)
+
 // Run performs a startup crash-recovery drain, then consumes non-blocking sink
 // notifications. Only one Run call may be active at a time.
 func (w *Worker) Run(ctx context.Context) error {
@@ -235,14 +240,70 @@ func (w *Worker) Run(ctx context.Context) error {
 		close(stop)
 	}()
 
-	w.drain(ctx)
+	var retryTimer *time.Timer
+	var retryC <-chan time.Time
+	var retryBackoff time.Duration
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+		}
+		retryC = nil
+		retryBackoff = 0
+	}
+	defer stopRetry()
+	scheduleRetry := func() {
+		if retryBackoff <= 0 {
+			retryBackoff = drainRetryInitialBackoff
+		} else {
+			retryBackoff = min(retryBackoff*2, drainRetryMaxBackoff)
+		}
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(retryBackoff)
+		} else {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(retryBackoff)
+		}
+		retryC = retryTimer.C
+	}
+	runDrain := func() error {
+		err := w.drainWithError(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			scheduleRetry()
+		} else {
+			stopRetry()
+		}
+		return err
+	}
+
+	if err := runDrain(); err != nil && ctx.Err() != nil {
+		return nil
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-retryC:
+			retryC = nil
+			if err := runDrain(); err != nil && ctx.Err() != nil {
+				return nil
+			}
 		case item := <-w.work:
 			if item.sync != nil {
-				err := w.drainWithError(ctx)
+				err := runDrain()
 				if err == nil && ctx.Err() != nil {
 					err = ctx.Err()
 				}
@@ -252,15 +313,27 @@ func (w *Worker) Run(ctx context.Context) error {
 				}
 				continue
 			}
+			// Drain pending rows in durable rowid order before handling any
+			// deduplicated replay, and skip the replay if the drain did not
+			// finish (so a replay never jumps ahead of an earlier snapshot or
+			// its own unprocessed original row).
+			drainErr := runDrain()
+			if ctx.Err() != nil {
+				return nil
+			}
+			if drainErr != nil {
+				continue
+			}
 			// New records are loaded from durable storage. A deduplicated replay
 			// is absent from Unprocessed once processed, so re-decode the stable
 			// dedupe-equivalent frame using row-order tie authority: it keeps
 			// equal-timestamp tie authority unless a competing write with a
 			// higher durable inbox rowid landed after replayAfterRowID.
 			if item.replay {
-				_, _ = w.handleRecordWithOptions(ctx, item.inboxID, item.record, true, item.replayAfterRowID)
+				if changed, _ := w.handleRecordWithOptions(ctx, item.inboxID, item.record, true, item.replayAfterRowID); changed {
+					w.signalChange()
+				}
 			}
-			w.drain(ctx)
 		}
 	}
 }

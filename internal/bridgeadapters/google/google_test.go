@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1088,7 +1089,7 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 			t.Fatalf("event order after status-only message = %v, want only [tee:%s]", gotAfterStatus, ingest.GoogleCodec)
 		}
 
-		// Conversation updates MUST bump OnLiveConversation before teeing.
+		// Conversation updates MUST bump OnLiveConversation exactly once before teeing.
 		fake.emit(&gmproto.Conversation{
 			ConversationID:       "conv-seq-1",
 			Type:                 gmproto.ConversationType_RCS,
@@ -1098,8 +1099,39 @@ func TestIngressTeeClientReadyForwardsConversations(t *testing.T) {
 		mu.Lock()
 		got := append([]string(nil), eventsSeen...)
 		mu.Unlock()
-		if len(got) < 3 || got[1] != "seq:conv-seq-1" || got[2] != "tee:"+ingest.GoogleCodec {
-			t.Fatalf("event order = %v, want seq:conv-seq-1 before tee:%s", got, ingest.GoogleCodec)
+		wantConv := []string{"tee:" + ingest.GoogleCodec, "seq:conv-seq-1", "tee:" + ingest.GoogleCodec}
+		if !slices.Equal(got, wantConv) {
+			t.Fatalf("event order after Conversation = %v, want %v", got, wantConv)
+		}
+
+		// ClientReady MUST also record each conversation exactly once before teeing.
+		fake.emit(&events.ClientReady{
+			SessionID: "sess-seq",
+			Conversations: []*gmproto.Conversation{
+				{
+					ConversationID:       "conv-ready-1",
+					Type:                 gmproto.ConversationType_RCS,
+					LastMessageTimestamp: 6000 * 1000,
+				},
+				{
+					ConversationID:       "conv-ready-2",
+					Type:                 gmproto.ConversationType_SMS,
+					LastMessageTimestamp: 7000 * 1000,
+				},
+			},
+		})
+
+		mu.Lock()
+		gotReady := append([]string(nil), eventsSeen[len(wantConv):]...)
+		mu.Unlock()
+		wantReady := []string{
+			"seq:conv-ready-1",
+			"seq:conv-ready-2",
+			"tee:" + ingest.GoogleCodec,
+			"tee:" + ingest.GoogleCodec,
+		}
+		if !slices.Equal(gotReady, wantReady) {
+			t.Fatalf("event order after ClientReady = %v, want %v", gotReady, wantReady)
 		}
 	})
 

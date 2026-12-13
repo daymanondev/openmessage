@@ -59,13 +59,24 @@ type EventHandler struct {
 const cookieSaveRetryDivisor = 10
 
 func (h *EventHandler) Handle(rawEvt any) {
+	h.handle(rawEvt, true)
+}
+
+// HandleRecordedLiveConversation applies an event whose live conversation
+// timestamps were already recorded and whose WithLiveConversationWrite lock
+// is already held by the caller.
+func (h *EventHandler) HandleRecordedLiveConversation(rawEvt any) {
+	h.handle(rawEvt, false)
+}
+
+func (h *EventHandler) handle(rawEvt any, recordAndLockLive bool) {
 	switch evt := rawEvt.(type) {
 	case *events.ClientReady:
-		h.handleClientReady(evt)
+		h.handleClientReady(evt, recordAndLockLive)
 	case *libgm.WrappedMessage:
 		h.handleMessage(evt)
 	case *gmproto.Conversation:
-		h.handleConversation(evt)
+		h.handleConversation(evt, recordAndLockLive)
 	case *events.AuthTokenRefreshed:
 		h.handleAuthRefresh()
 	case *events.PairSuccessful:
@@ -189,7 +200,7 @@ func liveConversationProtocol(conv *gmproto.Conversation) (string, int64, bool) 
 	return convID, ts, true
 }
 
-func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
+func (h *EventHandler) handleClientReady(evt *events.ClientReady, recordAndLockLive bool) {
 	h.Logger.Info().
 		Str("session_id", evt.SessionID).
 		Int("conversations", len(evt.Conversations)).
@@ -197,12 +208,19 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 	if h.OnPhoneRespondingChange != nil {
 		h.OnPhoneRespondingChange(true)
 	}
-	h.withLiveConversationWrite(func() {
-		h.RecordLiveConversations(evt)
+	write := func() {
+		if recordAndLockLive {
+			h.RecordLiveConversations(evt)
+		}
 		for _, conv := range evt.Conversations {
 			h.storeConversation(conv)
 		}
-	})
+	}
+	if recordAndLockLive {
+		h.withLiveConversationWrite(write)
+	} else {
+		write()
+	}
 	if len(evt.Conversations) > 0 && h.OnConversationsChange != nil {
 		h.OnConversationsChange()
 	}
@@ -322,16 +340,21 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 	return nil
 }
 
-func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
+func (h *EventHandler) handleConversation(conv *gmproto.Conversation, recordAndLockLive bool) {
 	var stored bool
-	h.withLiveConversationWrite(func() {
-		if h.OnLiveConversation != nil && conv != nil {
+	write := func() {
+		if recordAndLockLive && h.OnLiveConversation != nil && conv != nil {
 			if convID, protocolTS, ok := liveConversationProtocol(conv); ok {
 				h.OnLiveConversation(convID, protocolTS)
 			}
 		}
 		stored = h.storeConversation(conv)
-	})
+	}
+	if recordAndLockLive {
+		h.withLiveConversationWrite(write)
+	} else {
+		write()
+	}
 	if !stored {
 		return
 	}
