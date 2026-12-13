@@ -60,12 +60,10 @@ type ConversationEvent struct {
 	// "derived") prevents stale snapshots from overwriting newer titles.
 	UpdateOnlyIfExists           bool
 	KeepParticipantsIfEmpty      bool
-	KeepTitleIfEmpty             bool
 	TitleProvenance              string
 	DisplayProtocol              string
 	DisplayProtocolTS            int64
 	DisplayProtocolAuthoritative bool
-	ProtocolSender               *IdentityRef
 }
 
 type MessageEvent struct {

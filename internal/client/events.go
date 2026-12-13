@@ -28,24 +28,22 @@ type OnSessionInvalid func()
 type OnConnectionLost func()
 
 type EventHandler struct {
-	Store                     *db.Store
-	Logger                    zerolog.Logger
-	SessionPath               string
-	Client                    *Client
-	Now                       func() time.Time
-	PersistCookiesEvery       time.Duration
-	OnConversationsChange     func()
-	OnSessionInvalid          OnSessionInvalid
-	OnConnectionLost          OnConnectionLost
-	OnIncomingMessage         func(*db.Message)
-	OnPendingMedia            func(conversationID, messageID string)
-	OnMessagesChange          func(string)
-	OnRealtimeGapRecovered    func(string)
-	OnTypingChange            func(conversationID, senderName, senderNumber string, typing bool)
-	OnGoogleAvatarCandidates  func([]db.ContactAvatarCandidate)
-	OnPhoneRespondingChange   func(bool)
-	OnLiveConversation        func(convID string, protocolTS int64)
-	WithLiveConversationWrite func(func())
+	Store                    *db.Store
+	Logger                   zerolog.Logger
+	SessionPath              string
+	Client                   *Client
+	Now                      func() time.Time
+	PersistCookiesEvery      time.Duration
+	OnConversationsChange    func()
+	OnSessionInvalid         OnSessionInvalid
+	OnConnectionLost         OnConnectionLost
+	OnIncomingMessage        func(*db.Message)
+	OnPendingMedia           func(conversationID, messageID string)
+	OnMessagesChange         func(string)
+	OnRealtimeGapRecovered   func(string)
+	OnTypingChange           func(conversationID, senderName, senderNumber string, typing bool)
+	OnGoogleAvatarCandidates func([]db.ContactAvatarCandidate)
+	OnPhoneRespondingChange  func(bool)
 
 	cookieSaveMu     sync.Mutex
 	nextCookieSaveAt time.Time
@@ -59,24 +57,13 @@ type EventHandler struct {
 const cookieSaveRetryDivisor = 10
 
 func (h *EventHandler) Handle(rawEvt any) {
-	h.handle(rawEvt, true)
-}
-
-// HandleRecordedLiveConversation applies an event whose live conversation
-// timestamps were already recorded and whose WithLiveConversationWrite lock
-// is already held by the caller.
-func (h *EventHandler) HandleRecordedLiveConversation(rawEvt any) {
-	h.handle(rawEvt, false)
-}
-
-func (h *EventHandler) handle(rawEvt any, recordAndLockLive bool) {
 	switch evt := rawEvt.(type) {
 	case *events.ClientReady:
-		h.handleClientReady(evt, recordAndLockLive)
+		h.handleClientReady(evt)
 	case *libgm.WrappedMessage:
 		h.handleMessage(evt)
 	case *gmproto.Conversation:
-		h.handleConversation(evt, recordAndLockLive)
+		h.handleConversation(evt)
 	case *events.AuthTokenRefreshed:
 		h.handleAuthRefresh()
 	case *events.PairSuccessful:
@@ -142,65 +129,7 @@ func (h *EventHandler) handle(rawEvt any, recordAndLockLive bool) {
 	}
 }
 
-// RecordLiveConversations notifies OnLiveConversation for any live
-// conversation update before ingest teeing or legacy storage runs. Status-only
-// and message events, as well as snapshots without a display protocol, are
-// excluded because they never win equal-timestamp ties and must not strip a
-// concurrent listing's authority.
-func (h *EventHandler) RecordLiveConversations(rawEvt any) {
-	if h == nil || h.OnLiveConversation == nil {
-		return
-	}
-	switch evt := rawEvt.(type) {
-	case *gmproto.Conversation:
-		if convID, protocolTS, ok := liveConversationProtocol(evt); ok {
-			h.OnLiveConversation(convID, protocolTS)
-		}
-	case *events.ClientReady:
-		if evt != nil {
-			for _, conv := range evt.Conversations {
-				if convID, protocolTS, ok := liveConversationProtocol(conv); ok {
-					h.OnLiveConversation(convID, protocolTS)
-				}
-			}
-		}
-	}
-}
-
-func (h *EventHandler) withLiveConversationWrite(fn func()) {
-	if h != nil && h.WithLiveConversationWrite != nil {
-		h.WithLiveConversationWrite(fn)
-		return
-	}
-	fn()
-}
-
-func liveConversationID(conv *gmproto.Conversation) string {
-	if conv == nil {
-		return ""
-	}
-	if id := strings.TrimSpace(conv.GetConversationID()); id != "" {
-		return id
-	}
-	return strings.TrimSpace(conv.GetSomeKindOfGroupID().GetConversationID())
-}
-
-func liveConversationProtocol(conv *gmproto.Conversation) (string, int64, bool) {
-	if conv == nil {
-		return "", 0, false
-	}
-	convID := liveConversationID(conv)
-	if convID == "" || ConversationDisplayProtocol(conv.GetType()) == "" {
-		return "", 0, false
-	}
-	ts := conv.GetLastMessageTimestamp() / 1000
-	if ts < 0 {
-		ts = 0
-	}
-	return convID, ts, true
-}
-
-func (h *EventHandler) handleClientReady(evt *events.ClientReady, recordAndLockLive bool) {
+func (h *EventHandler) handleClientReady(evt *events.ClientReady) {
 	h.Logger.Info().
 		Str("session_id", evt.SessionID).
 		Int("conversations", len(evt.Conversations)).
@@ -208,18 +137,9 @@ func (h *EventHandler) handleClientReady(evt *events.ClientReady, recordAndLockL
 	if h.OnPhoneRespondingChange != nil {
 		h.OnPhoneRespondingChange(true)
 	}
-	write := func() {
-		if recordAndLockLive {
-			h.RecordLiveConversations(evt)
-		}
-		for _, conv := range evt.Conversations {
-			h.storeConversation(conv)
-		}
-	}
-	if recordAndLockLive {
-		h.withLiveConversationWrite(write)
-	} else {
-		write()
+
+	for _, conv := range evt.Conversations {
+		h.storeConversation(conv)
 	}
 	if len(evt.Conversations) > 0 && h.OnConversationsChange != nil {
 		h.OnConversationsChange()
@@ -340,22 +260,8 @@ func StoreAndReconcileGoogleMessage(store *db.Store, logger zerolog.Logger, wire
 	return nil
 }
 
-func (h *EventHandler) handleConversation(conv *gmproto.Conversation, recordAndLockLive bool) {
-	var stored bool
-	write := func() {
-		if recordAndLockLive && h.OnLiveConversation != nil && conv != nil {
-			if convID, protocolTS, ok := liveConversationProtocol(conv); ok {
-				h.OnLiveConversation(convID, protocolTS)
-			}
-		}
-		stored = h.storeConversation(conv)
-	}
-	if recordAndLockLive {
-		h.withLiveConversationWrite(write)
-	} else {
-		write()
-	}
-	if !stored {
+func (h *EventHandler) handleConversation(conv *gmproto.Conversation) {
+	if !h.storeConversation(conv) {
 		return
 	}
 	if h.OnConversationsChange != nil {

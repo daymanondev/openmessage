@@ -321,13 +321,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		newGoogleSupervisor := func() (*bridge.Supervisor, error) {
 			supervisorOptions := []bridge.SupervisorOption{
 				bridge.WithCredentialRepairer(repairer),
-				bridge.WithSnapshotObserver(googleSupervisorReconnectObserver(
-					logger,
-					publishOverallStatus,
-					func() {
-						a.StartRecentReconcile("supervisor_reconnected")
-					},
-				)),
+				bridge.WithSnapshotObserver(googleSupervisorObserver(logger, publishOverallStatus)),
 			}
 			if stack != nil {
 				supervisorOptions = append(supervisorOptions, bridge.WithConnectionSink(stack.Sink))

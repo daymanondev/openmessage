@@ -161,9 +161,6 @@ type App struct {
 	BackfillProgress          BackfillProgress
 	backfillRunning           atomic.Bool
 	reconcileRunning          atomic.Bool
-	reconcileMu               sync.Mutex
-	reconcilePending          bool
-	reconcilePendingReason    string
 	avatarSyncMu              sync.Mutex
 	avatarSyncOnce            sync.Once
 	avatarSyncWG              sync.WaitGroup
@@ -203,10 +200,6 @@ type App struct {
 	tempDataDir               string
 	pendingMediaMu            sync.Mutex
 	pendingMedia              map[string]struct{}
-	liveConvMu                sync.Mutex
-	liveConvApplyMu           sync.Mutex
-	liveConvWatchID           uint64
-	liveConvWatches           map[uint64]map[string]int64
 }
 
 type GoogleStatusSnapshot struct {
@@ -660,8 +653,6 @@ func (a *App) LoadAndConnect() error {
 		OnRealtimeGapRecovered: func(reason string) {
 			a.StartRecentReconcile(reason)
 		},
-		OnLiveConversation:        a.recordLiveConversation,
-		WithLiveConversationWrite: a.WithLiveConversationApply,
 		OnPhoneRespondingChange: func(responding bool) {
 			a.RecordGooglePhoneResponding(responding)
 			if !responding {
@@ -799,147 +790,11 @@ func (a *App) StartDeepBackfill() bool {
 }
 
 func (a *App) StartRecentReconcile(reason string) bool {
-	if reason == "supervisor_reconnected" {
-		if gen := a.currentGoogleGeneration(); gen != nil && gen.hasInitialGap.Load() {
-			if !gen.initialGapClaimed.CompareAndSwap(false, true) {
-				return false
-			}
-		}
-	}
-	return a.queueOrStartRecentReconcile(reason)
-}
-
-func (a *App) startRecentReconcileForInitialGap(reason string, gen *GoogleGeneration) bool {
-	if gen != nil && !gen.initialGapClaimed.CompareAndSwap(false, true) {
-		return false
-	}
-	return a.queueOrStartRecentReconcile(reason)
-}
-
-func (a *App) queueOrStartRecentReconcile(reason string) bool {
-	a.reconcileMu.Lock()
 	if a.backfillRunning.Load() || !a.reconcileRunning.CompareAndSwap(false, true) {
-		a.reconcilePending = true
-		a.reconcilePendingReason = reason
-		a.reconcileMu.Unlock()
 		return false
 	}
-	a.reconcilePending = false
-	a.reconcilePendingReason = ""
-	a.reconcileMu.Unlock()
-	go a.runRecentReconcileLoop(reason)
+	go a.reconcileRecentConversations(reason)
 	return true
-}
-
-func (a *App) runRecentReconcileLoop(reason string) {
-	for {
-		a.reconcileRecentConversations(reason)
-		a.reconcileMu.Lock()
-		if !a.reconcilePending || a.backfillRunning.Load() {
-			a.reconcileRunning.Store(false)
-			a.reconcileMu.Unlock()
-			return
-		}
-		reason = a.reconcilePendingReason
-		a.reconcilePending = false
-		a.reconcilePendingReason = ""
-		a.reconcileMu.Unlock()
-	}
-}
-
-func (a *App) currentGoogleGeneration() *GoogleGeneration {
-	if a == nil {
-		return nil
-	}
-	a.clientMu.RLock()
-	gen := a.googleGeneration
-	a.clientMu.RUnlock()
-	return gen
-}
-
-// WithLiveConversationApply serializes per-pass live conversation watch
-// creation/recording and ingress/store writes with reconcile's authoritative
-// tie-breaking writes.
-func (a *App) WithLiveConversationApply(fn func()) {
-	if fn == nil {
-		return
-	}
-	if a == nil {
-		fn()
-		return
-	}
-	a.liveConvApplyMu.Lock()
-	defer a.liveConvApplyMu.Unlock()
-	fn()
-}
-
-// RecentReconcileRunning reports whether a recent-conversation reconcile loop
-// is currently active.
-func (a *App) RecentReconcileRunning() bool {
-	return a != nil && a.reconcileRunning.Load()
-}
-
-func (a *App) beginLiveConversationWatch() uint64 {
-	if a == nil {
-		return 0
-	}
-	a.liveConvApplyMu.Lock()
-	defer a.liveConvApplyMu.Unlock()
-	a.liveConvMu.Lock()
-	a.liveConvWatchID++
-	watchID := a.liveConvWatchID
-	if a.liveConvWatches == nil {
-		a.liveConvWatches = make(map[uint64]map[string]int64)
-	}
-	a.liveConvWatches[watchID] = make(map[string]int64)
-	a.liveConvMu.Unlock()
-	return watchID
-}
-
-func (a *App) endLiveConversationWatch(watchID uint64) {
-	if a == nil || watchID == 0 {
-		return
-	}
-	a.liveConvMu.Lock()
-	delete(a.liveConvWatches, watchID)
-	a.liveConvMu.Unlock()
-}
-
-func (a *App) recordLiveConversation(convID string, protocolTS int64) {
-	if a == nil {
-		return
-	}
-	convID = strings.TrimSpace(convID)
-	if convID == "" {
-		return
-	}
-	if protocolTS < 0 {
-		protocolTS = 0
-	}
-	a.liveConvMu.Lock()
-	for _, maxTSByConv := range a.liveConvWatches {
-		if cur, ok := maxTSByConv[convID]; !ok || protocolTS > cur {
-			maxTSByConv[convID] = protocolTS
-		}
-	}
-	a.liveConvMu.Unlock()
-}
-
-func (a *App) hasLiveConversationSince(watchID uint64, convID string, minProtocolTS int64) bool {
-	if a == nil || watchID == 0 {
-		return false
-	}
-	convID = strings.TrimSpace(convID)
-	if convID == "" {
-		return false
-	}
-	if minProtocolTS < 0 {
-		minProtocolTS = 0
-	}
-	a.liveConvMu.Lock()
-	maxTS, ok := a.liveConvWatches[watchID][convID]
-	a.liveConvMu.Unlock()
-	return ok && maxTS >= minProtocolTS
 }
 
 var pendingMediaRefreshSchedule = []time.Duration{
@@ -1109,20 +964,7 @@ func (a *App) beginBackfill() bool {
 }
 
 func (a *App) endBackfill() {
-	a.reconcileMu.Lock()
 	a.backfillRunning.Store(false)
-	var startReason string
-	var start bool
-	if a.reconcilePending && a.reconcileRunning.CompareAndSwap(false, true) {
-		startReason = a.reconcilePendingReason
-		a.reconcilePending = false
-		a.reconcilePendingReason = ""
-		start = true
-	}
-	a.reconcileMu.Unlock()
-	if start {
-		go a.runRecentReconcileLoop(startReason)
-	}
 }
 
 func (a *App) emitConversationsChange() {

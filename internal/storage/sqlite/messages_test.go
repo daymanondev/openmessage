@@ -1178,8 +1178,8 @@ func TestMessagesInboxMigrationIsChecksummedAndStrict(t *testing.T) {
 		t,
 		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
 	)
-	if len(embeddedMigrations) != 14 {
-		t.Fatalf("embedded migrations = %d, want 14", len(embeddedMigrations))
+	if len(embeddedMigrations) != 13 {
+		t.Fatalf("embedded migrations = %d, want 13", len(embeddedMigrations))
 	}
 	assertPragmaInt(t, store.db, "user_version", len(embeddedMigrations))
 	ledger := readLedgerRow(t, store.db, 4)
@@ -1357,35 +1357,4 @@ func assertInboxUnprocessed(t *testing.T, store *Store, inboxID string) {
 
 func pointer(value string) *string {
 	return &value
-}
-
-func TestUnprocessedOrdersSameMillisecondByAppendOrder(t *testing.T) {
-	store, repository := openMessageTestRepository(
-		t,
-		func() time.Time { return time.UnixMilli(messageTestTimeMS) },
-	)
-	seedMessageProjectionGraph(t, store)
-
-	// Intentionally use descending lexical inbox IDs within the same millisecond
-	// so only rowid/append-sequence ordering returns them in insert order.
-	insertOrder := []string{"inbox-z", "inbox-a", "inbox-m"}
-	for _, id := range insertOrder {
-		rec := messageTestInbox(id, "account-a", "", []byte(id))
-		if _, err := repository.AppendInbox(context.Background(), rec); err != nil {
-			t.Fatalf("AppendInbox(%q): %v", id, err)
-		}
-	}
-
-	records, err := repository.Unprocessed(context.Background())
-	if err != nil {
-		t.Fatalf("Unprocessed(): %v", err)
-	}
-	if len(records) != len(insertOrder) {
-		t.Fatalf("Unprocessed() len = %d, want %d", len(records), len(insertOrder))
-	}
-	for i, want := range insertOrder {
-		if records[i].InboxID != want {
-			t.Fatalf("Unprocessed()[%d] = %q, want %q", i, records[i].InboxID, want)
-		}
-	}
 }

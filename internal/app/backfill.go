@@ -81,8 +81,6 @@ func (a *App) Backfill() error {
 
 	a.Logger.Info().Msg("Starting backfill of conversations and messages")
 
-	watchID := a.beginLiveConversationWatch()
-	defer a.endLiveConversationWatch(watchID)
 	resp, err := catchUp.gm.ListConversationsWithCursor(100, gmproto.ListConversationsRequest_INBOX, nil)
 	a.recordGoogleListPull(catchUp.token, "backfill", gmproto.ListConversationsRequest_INBOX, true, resp, err)
 	if err != nil {
@@ -94,7 +92,7 @@ func (a *App) Backfill() error {
 	a.Logger.Info().Int("count", len(convos)).Msg("Fetched conversations")
 
 	for _, conv := range convos {
-		if err := catchUp.storeReconciledConversation(conv, watchID); err != nil {
+		if err := catchUp.storeConversation(conv); err != nil {
 			if errors.Is(err, ErrGoogleHistoryClosed) {
 				break
 			}
@@ -760,6 +758,8 @@ func (a *App) BackfillConversationByPhone(phone string) error {
 }
 
 func (a *App) reconcileRecentConversations(reason string) {
+	defer a.reconcileRunning.Store(false)
+
 	catchUp := a.beginGoogleCatchUp("reconcile_" + reason)
 	if catchUp == nil {
 		a.Logger.Warn().Str("reason", reason).Msg("Skipping recent reconcile because client is not connected")
@@ -773,8 +773,6 @@ func (a *App) reconcileRecentConversations(reason string) {
 		Int("message_limit", recentReconcileMessageLimit).
 		Msg("Reconciling recent conversations")
 
-	watchID := a.beginLiveConversationWatch()
-	defer a.endLiveConversationWatch(watchID)
 	resp, err := catchUp.gm.ListConversationsWithCursor(recentReconcileConversationLimit, gmproto.ListConversationsRequest_INBOX, nil)
 	a.recordGoogleListPull(catchUp.token, "reconcile:"+reason, gmproto.ListConversationsRequest_INBOX, true, resp, err)
 	if err != nil {
@@ -798,7 +796,7 @@ func (a *App) reconcileRecentConversations(reason string) {
 			return
 		}
 
-		if err := catchUp.storeReconciledConversation(conv, watchID); err != nil {
+		if err := catchUp.storeConversation(conv); err != nil {
 			a.Logger.Warn().Err(err).Str("conv_id", conv.GetConversationID()).Msg("Recent reconcile: store conversation failed")
 		} else {
 			changed = true
@@ -987,19 +985,13 @@ func reconcileBatchReachedLocalBoundary(msgs []*gmproto.Message, localLatestTS i
 }
 
 func (a *App) storeConversation(conv *gmproto.Conversation) error {
-	return a.storeConversationWithAuthority(conv, false)
-}
-
-func (a *App) storeConversationWithAuthority(conv *gmproto.Conversation, authoritative bool) error {
 	dbConv, avatarCandidates := client.BuildConversationSnapshot(conv, "backfill")
 	if dbConv == nil {
 		return nil
 	}
-	// Bulk backfill replays fetched conversation snapshots rather than fresh
-	// connect/reconcile listings; keep its protocol ties non-authoritative so
-	// a delayed SMS backfill never overwrites a newer timestamp-tied live RCS
-	// transition.
-	dbConv.NonAuthoritativeProtocol = !authoritative
+	// A fetched listing can be older than a live snapshot with the same
+	// last-message time, so it never wins a display protocol tie.
+	dbConv.NonAuthoritativeProtocol = true
 	if err := a.Store.ApplyConversationSnapshot(dbConv); err != nil {
 		return err
 	}

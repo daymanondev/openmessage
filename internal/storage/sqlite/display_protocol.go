@@ -99,34 +99,13 @@ func (s *Store) UpdateConversationDisplayProtocol(
 	timestampMS int64,
 	allowEqual bool,
 ) (bool, error) {
-	changed, _, err := s.UpdateConversationDisplayProtocolWithOutcome(
-		ctx,
-		conversationID,
-		protocol,
-		timestampMS,
-		allowEqual,
-	)
-	return changed, err
-}
-
-// UpdateConversationDisplayProtocolWithOutcome updates display protocol
-// metadata and also reports whether this write counts as a competing protocol
-// write (either v2 applied it or it held tie authority at the stored
-// timestamp).
-func (s *Store) UpdateConversationDisplayProtocolWithOutcome(
-	ctx context.Context,
-	conversationID string,
-	protocol string,
-	timestampMS int64,
-	allowEqual bool,
-) (changed bool, competing bool, err error) {
 	if s == nil {
-		return false, false, nil
+		return false, nil
 	}
 	conversationID = strings.TrimSpace(conversationID)
 	nextProto := NormalizeDisplayProtocol(protocol)
 	if conversationID == "" || nextProto == "" {
-		return false, false, nil
+		return false, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -134,11 +113,11 @@ func (s *Store) UpdateConversationDisplayProtocolWithOutcome(
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, false, fmt.Errorf("begin display protocol update for %q: %w", conversationID, err)
+		return false, fmt.Errorf("begin display protocol update for %q: %w", conversationID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	changed, competing, err = applyConversationDisplayProtocolTx(
+	changed, err := applyConversationDisplayProtocolTx(
 		ctx,
 		tx,
 		conversationID,
@@ -147,12 +126,12 @@ func (s *Store) UpdateConversationDisplayProtocolWithOutcome(
 		allowEqual,
 	)
 	if err != nil || !changed {
-		return false, competing, err
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, false, fmt.Errorf("commit display protocol update for %q: %w", conversationID, err)
+		return false, fmt.Errorf("commit display protocol update for %q: %w", conversationID, err)
 	}
-	return true, true, nil
+	return true, nil
 }
 
 func applyConversationDisplayProtocolTx(
@@ -162,30 +141,23 @@ func applyConversationDisplayProtocolTx(
 	protocol string,
 	timestampMS int64,
 	allowEqual bool,
-) (bool, bool, error) {
+) (bool, error) {
 	conversation, err := getConversationTx(ctx, tx, conversationID)
 	if errors.Is(err, ErrNotFound) {
-		return false, false, nil
+		return false, nil
 	}
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 
-	nextProto := NormalizeDisplayProtocol(protocol)
-	normalizedTS := timestampMS
-	if normalizedTS < 0 {
-		normalizedTS = 0
-	}
-	curProto, curTS := ParseConversationDisplayProtocol(conversation.MetadataJSON)
 	nextMeta, changed := MergeConversationDisplayProtocolMetadata(
 		conversation.MetadataJSON,
-		nextProto,
-		normalizedTS,
+		protocol,
+		timestampMS,
 		allowEqual,
 	)
 	if !changed {
-		competing := allowEqual && curProto != "" && nextProto != "" && normalizedTS == curTS
-		return false, competing, nil
+		return false, nil
 	}
 
 	if _, err := tx.ExecContext(
@@ -194,9 +166,9 @@ func applyConversationDisplayProtocolTx(
 		nextMeta,
 		conversationID,
 	); err != nil {
-		return false, false, fmt.Errorf("update display protocol metadata for %q: %w", conversationID, err)
+		return false, fmt.Errorf("update display protocol metadata for %q: %w", conversationID, err)
 	}
-	return true, true, nil
+	return true, nil
 }
 
 // UpsertConversationMergingDisplayProtocol atomically upserts conversation inside
@@ -211,21 +183,6 @@ func (s *Store) UpsertConversationMergingDisplayProtocol(
 	timestampMS int64,
 	allowEqual bool,
 ) error {
-	_, err := s.upsertConversationMergingDisplayProtocol(ctx, false, conversation, protocol, timestampMS, allowEqual)
-	return err
-}
-
-// UpsertConversationMergingDisplayProtocolWithOutcome behaves like
-// UpsertConversationMergingDisplayProtocol and reports whether the write counts
-// as a competing display protocol write (applied by v2 or held tie authority
-// at the stored timestamp).
-func (s *Store) UpsertConversationMergingDisplayProtocolWithOutcome(
-	ctx context.Context,
-	conversation Conversation,
-	protocol string,
-	timestampMS int64,
-	allowEqual bool,
-) (bool, error) {
 	return s.upsertConversationMergingDisplayProtocol(ctx, false, conversation, protocol, timestampMS, allowEqual)
 }
 
@@ -239,8 +196,7 @@ func (s *Store) UpsertOwnedConversationMergingDisplayProtocol(
 	timestampMS int64,
 	allowEqual bool,
 ) error {
-	_, err := s.upsertConversationMergingDisplayProtocol(ctx, true, conversation, protocol, timestampMS, allowEqual)
-	return err
+	return s.upsertConversationMergingDisplayProtocol(ctx, true, conversation, protocol, timestampMS, allowEqual)
 }
 
 func (s *Store) upsertConversationMergingDisplayProtocol(
@@ -250,9 +206,9 @@ func (s *Store) upsertConversationMergingDisplayProtocol(
 	protocol string,
 	timestampMS int64,
 	allowEqual bool,
-) (bool, error) {
+) error {
 	if s == nil {
-		return false, nil
+		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -260,7 +216,7 @@ func (s *Store) upsertConversationMergingDisplayProtocol(
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("begin conversation upsert %q: %w", conversation.ConversationID, err)
+		return fmt.Errorf("begin conversation upsert %q: %w", conversation.ConversationID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -268,7 +224,7 @@ func (s *Store) upsertConversationMergingDisplayProtocol(
 	existing, err := getConversationByRemoteTx(ctx, tx, conversation.AccountID, conversation.RemoteConversationID)
 	if err == nil {
 		if owned && existing.ConversationID != conversation.ConversationID {
-			return false, fmt.Errorf(
+			return fmt.Errorf(
 				"upsert conversation %q: natural key (%q, %q): %w: %w",
 				conversation.ConversationID,
 				conversation.AccountID,
@@ -281,11 +237,10 @@ func (s *Store) upsertConversationMergingDisplayProtocol(
 			existingMeta = existing.MetadataJSON
 		}
 	} else if !errors.Is(err, ErrNotFound) {
-		return false, err
+		return err
 	}
 
-	var competing bool
-	conversation.MetadataJSON, competing = mergeMetadataForUpsert(
+	conversation.MetadataJSON = mergeMetadataForUpsert(
 		existingMeta,
 		conversation.MetadataJSON,
 		protocol,
@@ -295,17 +250,17 @@ func (s *Store) upsertConversationMergingDisplayProtocol(
 
 	if owned {
 		if err := upsertOwnedConversationOn(ctx, tx, conversation); err != nil {
-			return false, err
+			return err
 		}
 	} else {
 		if _, err := execConversationUpsertOn(ctx, tx, upsertConversationSQL, conversation); err != nil {
-			return false, err
+			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("commit conversation upsert %q: %w", conversation.ConversationID, err)
+		return fmt.Errorf("commit conversation upsert %q: %w", conversation.ConversationID, err)
 	}
-	return competing, nil
+	return nil
 }
 
 func mergeMetadataForUpsert(
@@ -314,7 +269,7 @@ func mergeMetadataForUpsert(
 	protocol string,
 	timestampMS int64,
 	allowEqual bool,
-) (string, bool) {
+) string {
 	merged := decodeMetadataMap(existingJSON)
 	if incoming := decodeMetadataMap(incomingJSON); len(incoming) > 0 {
 		if merged == nil {
@@ -334,22 +289,8 @@ func mergeMetadataForUpsert(
 			baseJSON = string(encoded)
 		}
 	}
-	nextProto := NormalizeDisplayProtocol(protocol)
-	normalizedTS := timestampMS
-	if normalizedTS < 0 {
-		normalizedTS = 0
-	}
-	curProto, curTS := ParseConversationDisplayProtocol(baseJSON)
-	if nextMeta, changed := MergeConversationDisplayProtocolMetadata(
-		baseJSON,
-		nextProto,
-		normalizedTS,
-		allowEqual,
-	); changed {
-		return nextMeta, true
-	}
-	competing := allowEqual && curProto != "" && nextProto != "" && normalizedTS == curTS
-	return baseJSON, competing
+	nextMeta, _ := MergeConversationDisplayProtocolMetadata(baseJSON, protocol, timestampMS, allowEqual)
+	return nextMeta
 }
 
 func decodeMetadataMap(raw string) map[string]any {
