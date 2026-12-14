@@ -1015,6 +1015,64 @@ func TestSearchIncludesConversationMetadataMatches(t *testing.T) {
 	}
 }
 
+func TestConversationDisplayProtocolJSON(t *testing.T) {
+	for _, tc := range []struct {
+		kind         gmproto.ConversationType
+		status, want string
+	}{
+		{gmproto.ConversationType_SMS, "TOMBSTONE_ONE_ON_ONE_RCS_CREATED", "Text"},
+		{gmproto.ConversationType_RCS, "TOMBSTONE_ONE_ON_ONE_SMS_CREATED", "RCS"},
+		{gmproto.ConversationType_UNKNOWN_CONVERSATION_TYPE, "TOMBSTONE_ONE_ON_ONE_RCS_CREATED", "RCS"},
+	} {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			ts := newTestServer(t)
+			h := &client.EventHandler{Store: ts.store, Logger: zerolog.Nop()}
+			h.Handle(&gmproto.Conversation{ConversationID: "c1", Name: "Alice", Type: tc.kind})
+			if err := ts.store.UpsertMessage(&db.Message{
+				MessageID: "m1", ConversationID: "c1", Status: tc.status, Body: "hello", TimestampMS: 100,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			check := func(path string, row map[string]any) {
+				t.Helper()
+				if row["ConversationID"] != "c1" || row["display_protocol"] != tc.want {
+					t.Errorf("%s: got %v, want c1 with display_protocol %q", path, row, tc.want)
+				}
+				if _, ok := row["phone_protocol"]; ok {
+					t.Errorf("%s: unexpected phone_protocol in %v", path, row)
+				}
+			}
+			for _, path := range []string{"/api/conversations", "/api/search?q=Alice", "/api/search?q=hello"} {
+				resp, err := http.Get(ts.server.URL + path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var rows []map[string]any
+				err = json.NewDecoder(resp.Body).Decode(&rows)
+				resp.Body.Close()
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("%s: expected one conversation, got %v (error %v)", path, rows, err)
+				}
+				check(path, rows[0])
+			}
+
+			// The favorite endpoint returns a single conversation.
+			const path = "/api/conversations/c1/favorite"
+			resp, err := http.Post(ts.server.URL+path, "application/json", strings.NewReader(`{"favorite":true}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var row map[string]any
+			if err := json.NewDecoder(resp.Body).Decode(&row); err != nil {
+				t.Fatal(err)
+			}
+			check(path, row)
+		})
+	}
+}
+
 func TestSearchRequiresQuery(t *testing.T) {
 	ts := newTestServer(t)
 

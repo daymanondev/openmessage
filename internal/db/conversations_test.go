@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"testing"
 )
@@ -788,6 +789,33 @@ func TestConversationDisplayProtocolPersistsFromMessages(t *testing.T) {
 	}
 	if got.DisplayProtocol != "RCS" {
 		t.Fatalf("display protocol after empty update = %q, want RCS", got.DisplayProtocol)
+	}
+}
+
+func TestUpsertConversationPreservesRawDisplayProtocol(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.UpsertConversation(&Conversation{
+		ConversationID: "c1", Participants: `[{"number":"+15555550101"}]`,
+		DisplayProtocol: "Text", PhoneProtocol: "RCS",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	conv, err := store.GetConversation("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := json.Marshal(conv); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertConversation(conv); err != nil {
+		t.Fatal(err)
+	}
+	var hint, phone string
+	if err := store.db.QueryRow(`SELECT display_protocol, phone_protocol FROM conversations WHERE conversation_id = 'c1'`).Scan(&hint, &phone); err != nil {
+		t.Fatal(err)
+	}
+	if hint != "Text" || phone != "RCS" {
+		t.Fatalf("stored display_protocol = %q, phone_protocol = %q, want Text and RCS", hint, phone)
 	}
 }
 

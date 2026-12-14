@@ -315,6 +315,10 @@ func (h *EventHandler) storeConversation(conv *gmproto.Conversation) bool {
 		LastMessageTS:  conv.GetLastMessageTimestamp() / 1000, // microseconds to milliseconds
 		UnreadCount:    unread,
 	}
+	dbConv.PhoneProtocol = map[gmproto.ConversationType]string{
+		gmproto.ConversationType_RCS: "RCS",
+		gmproto.ConversationType_SMS: "Text",
+	}[conv.GetType()]
 
 	if err := h.Store.ApplyConversationSnapshot(dbConv); err != nil {
 		h.Logger.Error().Err(err).Str("conv_id", dbConv.ConversationID).Msg("Failed to store conversation")

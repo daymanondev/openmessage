@@ -1,8 +1,10 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -51,12 +53,25 @@ type Conversation struct {
 	UnreadCount        int
 	SourcePlatform     string `json:"source_platform,omitempty"`  // sms, gchat, imessage, whatsapp, signal, telegram
 	DisplayProtocol    string `json:"display_protocol,omitempty"` // display-only SMS/RCS protocol detail
+	PhoneProtocol      string `json:"-"`                          // last known Google conversation type, independent of message hints
 	LastMessagePreview string `json:"last_message_preview,omitempty"`
 	UnifiedID          string `json:"unified_id,omitempty"`
 	UnifiedName        string `json:"unified_name,omitempty"`
 	IsFavorite         bool   `json:"is_favorite,omitempty"`
 	NotificationMode   string `json:"notification_mode,omitempty"` // all, mentions, muted
 	Tab                string `json:"tab,omitempty"`               // "" = Recent (inbox), "archive", or a custom tab id
+}
+
+// EffectiveDisplayProtocol prefers the phone's report over the message hint.
+func (c Conversation) EffectiveDisplayProtocol() string {
+	return cmp.Or(c.PhoneProtocol, c.DisplayProtocol)
+}
+
+// MarshalJSON replaces the hint only on the copy being sent to the client.
+func (c Conversation) MarshalJSON() ([]byte, error) {
+	type raw Conversation
+	c.DisplayProtocol = c.EffectiveDisplayProtocol()
+	return json.Marshal(raw(c))
 }
 
 type Message struct {
@@ -643,6 +658,9 @@ func (s *Store) migrate() error {
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
+	}
+	if _, err := s.db.Exec(`ALTER TABLE conversations ADD COLUMN phone_protocol TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name: phone_protocol") {
+		return fmt.Errorf("add conversation phone protocol: %w", err)
 	}
 	// Migrate existing DBs: add columns if missing (ignore errors if they already exist)
 	for _, col := range []string{
