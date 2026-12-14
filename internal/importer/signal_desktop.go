@@ -231,7 +231,8 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 			if canon, _ := store.GetMessageByID(canonID); canon != nil &&
 				canon.ConversationID == msg.ConversationID &&
 				canon.SourcePlatform == "signal" &&
-				canon.IsFromMe {
+				canon.IsFromMe &&
+				sameSignalSender(canon.SenderNumber, msg.SenderNumber) {
 				existing = canon
 				msg.MessageID = canon.MessageID
 				msg.SourceID = canon.SourceID
@@ -638,6 +639,17 @@ func signalDesktopResolveIdentity(value string, byServiceID, byE164 map[string]s
 	}
 	return signalDesktopIdentity{Address: value, Name: value}
 }
+
+// sameSignalSender reports whether two sender addresses can be the same
+// account. An unknown address matches, as before. Two known addresses must
+// agree, so one linked account's import can't take over another account's
+// sent message that happens to share its conversation and sent time.
+func sameSignalSender(a, b string) bool {
+	a, b = signalSenderFormat.Replace(strings.TrimSpace(a)), signalSenderFormat.Replace(strings.TrimSpace(b))
+	return a == "" || b == "" || a == b
+}
+
+var signalSenderFormat = strings.NewReplacer(" ", "", "-", "", "(", "", ")", "", ".", "")
 
 func signalDesktopMessageTimestamp(row signalDesktopMessageRow) int64 {
 	if row.SentAt > 0 {
