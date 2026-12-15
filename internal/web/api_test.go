@@ -814,6 +814,48 @@ func TestGetMessagesWithLimit(t *testing.T) {
 	}
 }
 
+// Ten copies of one notice fill a page with nothing to read. The page has to
+// hold limit other messages, or the thread may be too short to scroll.
+func TestGetMessagesFillsThePagePastRepeatedSwitchNotices(t *testing.T) {
+	ts := newTestServer(t)
+	if err := ts.store.UpsertConversation(&db.Conversation{ConversationID: "c1", Name: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 14; i++ {
+		msg := &db.Message{MessageID: fmt.Sprintf("m%02d", i), ConversationID: "c1", Body: "text", TimestampMS: int64(i * 100)}
+		if i > 4 {
+			msg.Body, msg.Status = "Texting with SMS/MMS", "TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT"
+		}
+		if err := ts.store.UpsertMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]string{
+		"?limit=3":            "m05 m04 m03",
+		"?limit=3&before=900": "m05 m04 m03",
+		"?limit=3&after=400":  "m05",
+		"?limit=1":            "m14", // for a notification, so never an older text
+	} {
+		resp, err := http.Get(ts.server.URL + "/api/conversations/c1/messages" + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msgs []db.Message
+		err = json.NewDecoder(resp.Body).Decode(&msgs)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]string, len(msgs))
+		for i, msg := range msgs {
+			ids[i] = msg.MessageID
+		}
+		if got := strings.Join(ids, " "); got != want {
+			t.Errorf("%s = %s, want %s", query, got, want)
+		}
+	}
+}
+
 func TestGetMessagesWithPagingParams(t *testing.T) {
 	ts := newTestServer(t)
 

@@ -470,6 +470,29 @@ func storedMessageStateTx(tx *sql.Tx, messageID string) (body, mime, status stri
 	return body, mime, status, ingestSeq, existed, err
 }
 
+// notARepeatedNotice is the part of a thread page's query that leaves out
+// repeated protocol-switch notices. Google can send one notice many times, each
+// with its own ID. In a direct thread, a switch notice that says the same as the
+// system notice before it adds nothing. The query skips it, so that a full page
+// still has limit messages to show. CASE keeps SQLite from looking for an
+// earlier notice unless the message is a switch notice itself.
+const notARepeatedNotice = `
+			AND NOT IFNULL(CASE WHEN
+				messages.status GLOB 'TOMBSTONE_PROTOCOL_SWITCH*'
+				AND (SELECT is_group FROM conversations WHERE conversation_id = messages.conversation_id) = 0
+				THEN (messages.status, messages.body) = (
+					SELECT earlier.status, earlier.body
+					FROM messages earlier
+					WHERE earlier.conversation_id = messages.conversation_id
+						AND earlier.status GLOB 'TOMBSTONE_*'
+						AND (earlier.timestamp_ms, earlier.message_id) < (messages.timestamp_ms, messages.message_id)
+					ORDER BY earlier.timestamp_ms DESC, earlier.message_id DESC
+					LIMIT 1
+				) END, 0)
+`
+
+// GetMessagesByConversation returns the newest stored messages, newest first.
+// It includes the repeated notices that thread pages leave out.
 func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*Message, error) {
 	rows, err := s.db.Query(`
 		SELECT `+messageColumns+`
@@ -485,11 +508,13 @@ func (s *Store) GetMessagesByConversation(conversationID string, limit int) ([]*
 	return scanMessages(rows)
 }
 
+// GetMessagesByConversationBefore returns a thread page, newest first, without
+// repeated notices.
 func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS int64, beforeID string, limit int) ([]*Message, error) {
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND timestamp_ms < ?
+		WHERE conversation_id = ? AND timestamp_ms < ?` + notARepeatedNotice + `
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`
@@ -498,7 +523,7 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 		query = `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))
+		WHERE conversation_id = ? AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))` + notARepeatedNotice + `
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`
@@ -512,11 +537,13 @@ func (s *Store) GetMessagesByConversationBefore(conversationID string, beforeMS 
 	return scanMessages(rows)
 }
 
+// GetMessagesByConversationAfter returns a thread page, oldest first, without
+// repeated notices.
 func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS int64, afterID string, limit int) ([]*Message, error) {
 	query := `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND timestamp_ms > ?
+		WHERE conversation_id = ? AND timestamp_ms > ?` + notARepeatedNotice + `
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
 	`
@@ -525,7 +552,7 @@ func (s *Store) GetMessagesByConversationAfter(conversationID string, afterMS in
 		query = `
 		SELECT ` + messageColumns + `
 		FROM messages
-		WHERE conversation_id = ? AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))
+		WHERE conversation_id = ? AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))` + notARepeatedNotice + `
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
 	`
@@ -661,6 +688,8 @@ func (s *Store) GetMessagesByConversationBetween(conversationID string, startMS,
 	return scanMessages(rows)
 }
 
+// GetMessagesAroundMessage returns a message and the thread around it, oldest
+// first, without repeated notices. The message itself is always there.
 func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, before, after int) ([]*Message, error) {
 	if before < 0 {
 		before = 0
@@ -688,7 +717,7 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
-			AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))
+			AND (timestamp_ms < ? OR (timestamp_ms = ? AND message_id < ?))`+notARepeatedNotice+`
 		ORDER BY timestamp_ms DESC, message_id DESC
 		LIMIT ?
 	`, conversationID, anchor.TimestampMS, anchor.TimestampMS, anchor.MessageID, before)
@@ -704,7 +733,7 @@ func (s *Store) GetMessagesAroundMessage(conversationID, messageID string, befor
 		SELECT `+messageColumns+`
 		FROM messages
 		WHERE conversation_id = ?
-			AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))
+			AND (timestamp_ms > ? OR (timestamp_ms = ? AND message_id > ?))`+notARepeatedNotice+`
 		ORDER BY timestamp_ms ASC, message_id ASC
 		LIMIT ?
 	`, conversationID, anchor.TimestampMS, anchor.TimestampMS, anchor.MessageID, after)

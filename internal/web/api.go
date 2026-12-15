@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -1204,8 +1205,13 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 			msgs, err = reads.GetMessagesByConversationAfter(convID, afterMS, afterID, limit)
 		case beforeMS > 0:
 			msgs, err = reads.GetMessagesByConversationBefore(convID, beforeMS, beforeID, limit)
-		default:
+		case limit == 1:
+			// The browser asks for one message when it shows a notification.
+			// It needs the newest one, even if the thread leaves that out.
 			msgs, err = reads.GetMessagesByConversation(convID, limit)
+		default:
+			// The newest page: everything before a time no message can have.
+			msgs, err = reads.GetMessagesByConversationBefore(convID, math.MaxInt64, "", limit)
 		}
 		if err != nil {
 			httpError(w, "get messages: "+err.Error(), 500)
