@@ -1,0 +1,106 @@
+name: Small version broken Go versions (temporary)
+on:
+  push:
+    branches: ['test/om-399-small']
+permissions:
+  contents: read
+jobs:
+  broken-go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUN: 'TestSignalDesktopImportLeavesNewSendsToOpenMessage|TestProjectorStartupReplayKeepsNewerRecency'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Every broken version must fail
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "main-import": [
+            "internal/importer/signal_desktop.go",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age >= 0 && age < signalDesktopNewSend.Milliseconds()",
+            "age := signalDesktopNow().UnixMilli(); age < 0"
+           ],
+           "skips-forever": [
+            "internal/importer/signal_desktop.go",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age >= 0 && age < signalDesktopNewSend.Milliseconds()",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age >= 0"
+           ],
+           "skips-a-fast-clock": [
+            "internal/importer/signal_desktop.go",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age >= 0 && age < signalDesktopNewSend.Milliseconds()",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age < signalDesktopNewSend.Milliseconds()"
+           ],
+           "skips-replies": [
+            "internal/importer/signal_desktop.go",
+            "\t\tif existing == nil && msg.IsFromMe && msg.TimestampMS > 0 {",
+            "\t\tif existing == nil && msg.TimestampMS > 0 {"
+           ],
+           "one-ms-too-long": [
+            "internal/importer/signal_desktop.go",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age >= 0 && age < signalDesktopNewSend.Milliseconds()",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age >= 0 && age <= signalDesktopNewSend.Milliseconds()"
+           ],
+           "half-a-minute": [
+            "internal/importer/signal_desktop.go",
+            "signalDesktopNewSend = time.Minute",
+            "signalDesktopNewSend = 30 * time.Second"
+           ],
+           "two-minutes": [
+            "internal/importer/signal_desktop.go",
+            "signalDesktopNewSend = time.Minute",
+            "signalDesktopNewSend = 2 * time.Minute"
+           ],
+           "skips-in-a-one-time-import": [
+            "internal/importer/signal_desktop.go",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age >= 0 && age < signalDesktopNewSend.Milliseconds()",
+            "age := signalDesktopNow().UnixMilli() - msg.TimestampMS; age >= 0 && age < signalDesktopNewSend.Milliseconds()"
+           ],
+           "needs-the-same-text": [
+            "internal/importer/signal_desktop.go",
+            "\t\t\t\tcanon.ConversationID == msg.ConversationID &&\n",
+            "\t\t\t\tcanon.ConversationID == msg.ConversationID && canon.Body == msg.Body &&\n"
+           ],
+           "older-send-not-stored": [
+            "internal/db/messages.go",
+            "\tif err := s.upsertMessageAndIndexTx(tx, m); err != nil {\n\t\treturn \"\", err\n\t}\n\t// The v2 projector",
+            "\tvar last int64\n\t_ = tx.QueryRow(`SELECT last_message_ts FROM conversations WHERE conversation_id = ?`, m.ConversationID).Scan(&last)\n\tif last > m.TimestampMS {\n\t\treturn \"\", nil\n\t}\n\tif err := s.upsertMessageAndIndexTx(tx, m); err != nil {\n\t\treturn \"\", err\n\t}\n\t// The v2 projector"
+           ],
+           "only-signal-keeps-its-place": [
+            "internal/db/messages.go",
+            "SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {\n\t\treturn \"\", err\n\t}\n\tif deleteDraftID",
+            "SET last_message_ts = CASE WHEN ? = 'signal' THEN MAX(last_message_ts, ?) ELSE ? END WHERE conversation_id = ?`, m.SourcePlatform, m.TimestampMS, m.TimestampMS, m.ConversationID); err != nil {\n\t\treturn \"\", err\n\t}\n\tif deleteDraftID"
+           ],
+           "replay-moves-the-chat-back": [
+            "internal/db/messages.go",
+            "\tif _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {\n\t\treturn \"\", err\n\t}\n\tif deleteDraftID",
+            "\tif _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {\n\t\treturn \"\", err\n\t}\n\tif deleteDraftID"
+           ],
+           "send-never-moves-the-chat": [
+            "internal/db/messages.go",
+            "\tif _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {\n\t\treturn \"\", err\n\t}\n\tif deleteDraftID",
+            "\tif deleteDraftID"
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, a, b = V[sys.argv[1]]; s = open(p).read(); assert s.count(a) == 1; open(p, "w").write(s.replace(a, b))
+          PY
+          go test -count=1 -v -run "$RUN" ./internal/importer ./internal/v2wire > /tmp/base 2>&1 || { tail -40 /tmp/base; echo "PROBE go baseline FAILS"; exit 1; }
+          echo "PROBE go baseline: $(grep -c -- '--- PASS' /tmp/base) passed, $(grep -c -- '--- SKIP' /tmp/base) skipped"
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal cmd
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            go vet ./internal/importer ./internal/v2wire > /tmp/vet 2>&1 || { echo "PROBE $v DOES NOT BUILD: $(tail -3 /tmp/vet | tr '\n' ' ')"; bad=1; continue; }
+            if go test -count=1 -run "$RUN" ./internal/importer ./internal/v2wire > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(grep -E '_test.go:[0-9]+:|--- FAIL' /tmp/out | sed 's/^ *//' | cut -c1-150 | sort -u | head -6 | tr '\n' ' ')"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken-go=all caught PASS"
+          exit $bad
