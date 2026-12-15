@@ -1,0 +1,255 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/photo-viewer.spec.js --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "never-shown": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      if (photos.some(Boolean)) button.hidden = false;\n",
+              ""
+             ]
+            ]
+           ],
+           "shown-for-one-photo": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      button.hidden = true;\n      button._photoOffset",
+              "      button._photoOffset"
+             ]
+            ]
+           ],
+           "offers-a-photo-being-sent": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      if (isSendingMessageStatus(message.Status)) continue;\n",
+              ""
+             ]
+            ]
+           ],
+           "offers-videos": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      if (messageMediaDownloadInfo(message).kind !== 'image') continue;\n",
+              ""
+             ]
+            ]
+           ],
+           "offers-missing-photos": [
+            "internal/web/static/index.html",
+            [
+             [
+              "messageElementByID(message.MessageID)).canDownload) return message;",
+              "messageElementByID(message.MessageID))) return message;"
+             ]
+            ]
+           ],
+           "offers-photos-that-failed-to-load": [
+            "internal/web/static/index.html",
+            [
+             [
+              "messageMediaDownloadInfo(message, messageElementByID(message.MessageID)).canDownload",
+              "messageMediaDownloadInfo(message).canDownload"
+             ]
+            ]
+           ],
+           "missing-photo-traps": [
+            "internal/web/static/index.html",
+            [
+             [
+              "messageIDString(message) === overlay._triggerMsgID);",
+              "overlay._triggerEl.isConnected && messageIDString(message) === overlay._triggerMsgID);"
+             ]
+            ]
+           ],
+           "right-arrow-dead": [
+            "internal/web/static/index.html",
+            [
+             [
+              "moveFullscreenPhoto(overlay, e.key === 'ArrowLeft' ? -1 : 1);",
+              "if (e.key === 'ArrowLeft') moveFullscreenPhoto(overlay, -1);"
+             ]
+            ]
+           ],
+           "arrows-ignore-zoom": [
+            "internal/web/static/index.html",
+            [
+             [
+              "!e.altKey && !overlay.classList.contains('is-zoomed');",
+              "!e.altKey;"
+             ]
+            ]
+           ],
+           "arrows-with-other-keys": [
+            "internal/web/static/index.html",
+            [
+             [
+              "          && !e.metaKey && !e.ctrlKey && !e.altKey && !overlay",
+              "          && !overlay"
+             ]
+            ]
+           ],
+           "focus-not-kept": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (button) opened.querySelector(`.${button.className}`).focus({ preventScroll: true });\n",
+              ""
+             ]
+            ]
+           ],
+           "space-closes": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    opened.focus({ preventScroll: true });\n",
+              ""
+             ]
+            ]
+           ],
+           "focus-not-returned": [
+            "internal/web/static/index.html",
+            [
+             [
+              "openMediaElementFullscreen(messageElementByID(message.MessageID).querySelector('.msg-media img'), { fromKeyboard: true });",
+              "openMediaElementFullscreen(messageElementByID(message.MessageID).querySelector('.msg-media img'), { fromKeyboard: false });"
+             ]
+            ]
+           ],
+           "focus-lost-to-a-hidden-photo": [
+            "internal/web/static/index.html",
+            [
+             [
+              "        if (triggerEl.tagName === 'IMG' && document.activeElement !== triggerEl) $composeInput.focus({ preventScroll: true });\n",
+              ""
+             ]
+            ]
+           ],
+           "end-button-drops-focus": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      button.setAttribute('aria-disabled', String(!photos[i]));\n",
+              "      button.setAttribute('aria-disabled', String(!photos[i]));\n      button.disabled = !photos[i];\n"
+             ]
+            ]
+           ],
+           "buttons-vanish": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      if (photos.some(Boolean)) button.hidden = false;\n",
+              "      button.hidden = !photos.some(Boolean);\n"
+             ]
+            ]
+           ],
+           "previous-not-reached-by-tab": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      button._photoOffset = offset;\n",
+              "      button._photoOffset = offset;\n      if (offset < 0) button.tabIndex = -1;\n"
+             ]
+            ]
+           ],
+           "redraw-unnoticed": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    scheduleMediaLoaderLabels($messagesArea);\n    syncFullscreenPhotoNav();\n",
+              "    scheduleMediaLoaderLabels($messagesArea);\n"
+             ]
+            ]
+           ],
+           "missing-neighbor-unnoticed": [
+            "internal/web/static/index.html",
+            [
+             [
+              "'Video unavailable' : 'Image unavailable');\n    syncFullscreenPhotoNav();\n",
+              "'Video unavailable' : 'Image unavailable');\n"
+             ]
+            ]
+           ],
+           "only-drawn-photos": [
+            "internal/web/static/index.html",
+            [
+             [
+              "messageElementByID(message.MessageID)).canDownload) return message;",
+              "messageElementByID(message.MessageID)).canDownload && messageElementByID(message.MessageID)) return message;"
+             ]
+            ]
+           ],
+           "thread-stays-put": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    window.scrollToMessage(message.MessageID);\n",
+              ""
+             ]
+            ]
+           ],
+           "wrong-download": [
+            "internal/web/static/index.html",
+            [
+             [
+              "openMediaElementFullscreen(messageElementByID(message.MessageID).querySelector('.msg-media img'), { fromKeyboard: true });",
+              "openMediaElementFullscreen(messageElementByID(message.MessageID).querySelector('.msg-media img'), { downloadSrc: overlay._triggerEl.dataset.mediaSrc, fromKeyboard: true });"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/photo-viewer.spec.js --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/photo-viewer.spec.js --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
