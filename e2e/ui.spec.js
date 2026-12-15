@@ -25,6 +25,25 @@ const primaryRegressionSpecs = new Set([
   'sends an AI draft from the thread banner',
 ]);
 
+// The queued messages the page has saved: one record each, plus any in the v1
+// list that have no record.
+async function storedSends(page) {
+  return page.evaluate(() => {
+    const items = new Map(JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').map(item => [item.id, item]));
+    for (const key of Object.keys(localStorage)) {
+      const [, id] = key.split('openmessage.pendingSend.v2.');
+      if (id) items.set(id, JSON.parse(localStorage.getItem(key)));
+    }
+    return Array.from(items.values()).filter(item => item.status !== 'done');
+  });
+}
+
+async function patchStoredSend(page, id, patch) {
+  await page.evaluate(({ key, patch }) => {
+    localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), ...patch }));
+  }, { key: `openmessage.pendingSend.v2.${id}`, patch });
+}
+
 async function openConversation(page, name) {
   await page.locator('#conversation-list .convo-name').getByText(name, { exact: true }).first().click();
   await expect(page.locator('#chat-header-name')).toHaveText(name);
@@ -3216,7 +3235,7 @@ test('keeps a transient Google send failure queued until reconnect', async ({ pa
 
   await expect.poll(() => sendRequests).toBe(2);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(async () => (await storedSends(page)).length)
     .toBe(0);
 });
 
@@ -3389,7 +3408,7 @@ test('preserves text and attachment when the send queue is full', async ({ page 
   await expect(page.locator('#attach-preview')).toHaveClass(/active/);
   await expect(page.locator('#messages-area')).not.toContainText(outbound);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(async () => (await storedSends(page)).length)
     .toBe(49);
   expect(sendRequests).toBe(0);
   expect(sendMediaRequests).toBe(0);
@@ -4008,7 +4027,7 @@ test('hydrates a queued pending video preview after page reload', async ({ page 
     backfill: { running: false },
   });
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(async () => (await storedSends(page)).length)
     .toBe(0);
   await expect(page.locator('#messages-area .msg').last().locator('video[src^="/api/media/"]')).toBeVisible({ timeout: 20_000 });
   await expect(page.locator('#messages-area .msg .msg-media-loading.is-error')).toHaveCount(0);
@@ -4576,7 +4595,7 @@ test('retries a failed queued message from the bubble', async ({ page }) => {
   await latestMessage.locator('.msg-retry-send').click();
 
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(async () => (await storedSends(page)).length)
     .toBe(0);
   await expect(page.locator('#messages-area .msg').filter({ hasText: outbound })).toHaveCount(1);
   const retriedMessage = page.locator('#messages-area .msg').filter({ hasText: outbound }).last();
@@ -4625,7 +4644,7 @@ test('prunes a stale failed queued bubble when the retry is already sent', async
   await expect(recoveredMessage.locator('.msg-status.status-failed')).toHaveCount(0);
   await expect(recoveredMessage.locator('.msg-retry-send')).toHaveCount(0);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(async () => (await storedSends(page)).length)
     .toBe(0);
 });
 
@@ -6663,7 +6682,7 @@ test('promotes tmp_ send to real ID and patches status/reactions in place withou
   const msg = page.locator('#messages-area .msg').filter({ hasText: outbound });
   await expect(msg).toHaveCount(1);
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(async () => (await storedSends(page)).length)
     .toBe(1);
   await expect(msg).toHaveAttribute('data-msg-id', /^tmp_/);
   await expect(msg.locator('.msg-status')).toHaveClass(/status-sending/);
@@ -6683,7 +6702,7 @@ test('promotes tmp_ send to real ID and patches status/reactions in place withou
 
   releaseOutbox();
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(async () => (await storedSends(page)).length)
     .toBe(0);
 
   // Open full emoji panel while still tmp_ and type/focus search input before promoting to realID.
@@ -6842,7 +6861,7 @@ test('keeps failed queued send mounted across retry and ignores stale pre-send f
   await staleFetchStarted;
   await msg.locator('.msg-retry-send').click();
   await expect
-    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length))
+    .poll(async () => (await storedSends(page)).length)
     .toBe(0);
   await expect(msg).toHaveAttribute('data-msg-id', realID);
   await expect(msg.locator('.msg-status')).toHaveClass(/status-sent/);
@@ -8953,12 +8972,7 @@ test('fullscreen modal traps focus, keeps shortcuts isolated, prioritizes Escape
     expect(legacyTmpID).toMatch(/^tmp_/);
 
     // Backdate the queued item >120s and reload while offline so only acceptance time can match the real echo.
-    await page.evaluate(({ tmpID, backdatedTS }) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      const updated = queue.map(item => (item.id === tmpID ? { ...item, timestamp_ms: backdatedTS } : item));
-      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-    }, { tmpID: legacyTmpID, backdatedTS: backdatedEnqueueTS });
+    await patchStoredSend(page, legacyTmpID, { timestamp_ms: backdatedEnqueueTS });
 
     await page.reload();
     await openConversation(page, 'Rachel Green');
@@ -9471,12 +9485,7 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
     const tmpID = await initialTmpMsg.getAttribute('data-msg-id');
     expect(tmpID).toMatch(/^tmp_/);
 
-    await page.evaluate(({ id, ts }) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      const updated = queue.map(item => (item.id === id ? { ...item, timestamp_ms: ts } : item));
-      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-    }, { id: tmpID, ts: backdatedTmpTS });
+    await patchStoredSend(page, tmpID, { timestamp_ms: backdatedTmpTS });
 
     await page.reload();
     await openConversation(page, 'Rachel Green');
@@ -9533,11 +9542,7 @@ test('off-window queued media retry failure does not rebind fullscreen trigger t
 
     // POST fails; Pass 2 must keep tmp_A unbound and clear stale tracking.
     releaseRetrySend();
-    await expect.poll(() => page.evaluate((id) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      return queue.find(item => item.id === id)?.status || '';
-    }, tmpID)).toBe('failed');
+    await expect.poll(async () => (await storedSends(page)).find(item => item.id === tmpID)?.status || '').toBe('failed');
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     expect(await overlay.evaluate(el => el._triggerMsgID)).toBe(tmpID);
 
@@ -10032,12 +10037,7 @@ test('off-window queued video uses acceptedTempMessageIDs before legacy echo mat
     const tmpID = await initialTmpMsg.getAttribute('data-msg-id');
     expect(tmpID).toMatch(/^tmp_/);
 
-    await page.evaluate(({ id, ts }) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      const updated = queue.map(item => (item.id === id ? { ...item, timestamp_ms: ts } : item));
-      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-    }, { id: tmpID, ts: backdatedTmpTS });
+    await patchStoredSend(page, tmpID, { timestamp_ms: backdatedTmpTS });
 
     await page.reload();
     await openConversation(page, 'Rachel Green');
@@ -10085,11 +10085,7 @@ test('off-window queued video uses acceptedTempMessageIDs before legacy echo mat
     // Server returns A's real ID while only competing video B is in the thread so far.
     includeOtherVideoB = true;
     releaseRetrySend();
-    await expect.poll(() => page.evaluate((id) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      return queue.some(item => item.id === id);
-    }, tmpID)).toBe(false);
+    await expect.poll(async () => (await storedSends(page)).some(item => item.id === tmpID)).toBe(false);
 
     const videoB = page.locator('#messages-area .msg[data-msg-id="e2e-competing-video-b"] .msg-media video');
     await expect(videoB).toBeVisible({ timeout: 10_000 });
@@ -10321,12 +10317,7 @@ test('Pass 2 leaves off-window settling video unbound without seeking competing 
     await page.locator('#send-btn').click();
     await expect(page.locator('#messages-area .msg[data-msg-id^="tmp_"]')).toHaveCount(2);
 
-    await page.evaluate(({ id, ts }) => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      const updated = queue.map(item => (item.id === id ? { ...item, timestamp_ms: ts } : item));
-      window.localStorage.setItem('openmessage.pendingSends.v1', JSON.stringify(updated));
-    }, { id: tmpID, ts: backdatedTmpTS });
+    await patchStoredSend(page, tmpID, { timestamp_ms: backdatedTmpTS });
 
     await page.reload();
     await openConversation(page, 'Rachel Green');
@@ -10395,11 +10386,7 @@ test('Pass 2 leaves off-window settling video unbound without seeking competing 
     // Post-flush poll delivers A's echo outside the 140-row window alongside in-window video B.
     includeOffWindowEchoA = true;
     releaseTextSend();
-    await expect.poll(() => page.evaluate(() => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      const queue = raw ? JSON.parse(raw) : [];
-      return queue.length;
-    })).toBe(0);
+    await expect.poll(async () => (await storedSends(page)).length).toBe(0);
     // Wait until the post-echo fetch (carrying off-window echo A) commits and renders the bottom marker.
     // Without a returned message_id or exact MediaID match, Pass 2 leaves the viewer unbound without seeking B.
     await expect(page.locator('#messages-area .msg[data-msg-id="e2e-echo-arrived-marker"]')).toBeVisible({ timeout: 10_000 });
@@ -11109,10 +11096,7 @@ test('switching conversations closes fullscreen viewer so another thread cannot 
     await expect(overlay).toHaveCount(0);
 
     releaseSlowSend();
-    await expect.poll(() => page.evaluate(() => {
-      const raw = window.localStorage.getItem('openmessage.pendingSends.v1');
-      return raw ? JSON.parse(raw).length : 0;
-    })).toBe(0);
+    await expect.poll(async () => (await storedSends(page)).length).toBe(0);
     await expect(overlay).toHaveCount(0);
   } finally {
     if (releaseSlowSend) releaseSlowSend();
@@ -11703,14 +11687,14 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
     ),
   });
   await page.locator('#compose-input').fill('Media + text rollback');
-  const queueBeforeTextFail = await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length);
+  const queueBeforeTextFail = (await storedSends(page)).length;
   await failSecondQueuedSendID('Injected second-item enqueue failure');
   await page.locator('#send-btn').click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await expect(page.locator('#attach-preview')).toHaveClass(/active/);
   await expect(page.locator('#compose-input')).toHaveValue('Media + text rollback');
   await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length)).toBe(queueBeforeTextFail);
+  expect((await storedSends(page)).length).toBe(queueBeforeTextFail);
   await page.locator('#send-btn').click();
   await expect(page.locator('#schedule-custom')).toBeHidden();
 
@@ -11769,14 +11753,14 @@ test('compose popovers and strips stay bounded inside narrow panes with all five
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await page.locator('#compose-gif-btn').click();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
-  const queueBeforeGifFail = await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length);
+  const queueBeforeGifFail = (await storedSends(page)).length;
   await failSecondQueuedSendID('Injected GIF second-item enqueue failure');
   await page.locator('#compose-gif-grid .gif-tile').first().click();
   await expect(page.locator('#schedule-custom')).toBeVisible();
   await expect(page.locator('#compose-gif-panel')).toHaveClass(/show/);
   await expect(page.locator('#compose-input')).toHaveValue('GIF schedule check');
   await expect(page.locator('#thread-feedback')).toHaveClass(/active/);
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('openmessage.pendingSends.v1') || '[]').length)).toBe(queueBeforeGifFail);
+  expect((await storedSends(page)).length).toBe(queueBeforeGifFail);
   await page.locator('#compose-gif-grid .gif-tile').first().click();
   await expect(page.locator('#schedule-custom')).toBeHidden();
   await expect(page.locator('#compose-gif-panel')).not.toHaveClass(/show/);
