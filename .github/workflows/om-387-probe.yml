@@ -1,0 +1,353 @@
+name: Small version browser tests (temporary)
+on:
+  push:
+    branches: ['test/om-*-small']
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full-suite, new-tests-repeated, broken-versions]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bunx playwright install --with-deps chromium
+      - name: Full suite
+        if: matrix.arm == 'full-suite'
+        run: bun run test:e2e && echo "PROBE full-suite PASS"
+      - name: New tests, five times
+        if: matrix.arm == 'new-tests-repeated'
+        run: bunx playwright test e2e/scroll-to-bottom.spec.js --retries=0 --repeat-each=5 --reporter=line && echo "PROBE repeat=all PASS"
+      - name: Every broken version must fail
+        if: matrix.arm == 'broken-versions'
+        run: |
+          cat > /tmp/v.py <<'PY'
+          import json, sys
+          V = json.loads(r"""{
+           "stays-at-the-end": [
+            "internal/web/static/index.html",
+            [
+             [
+              "(isThreadNearBottom(24) && lastRenderedWindowEnd",
+              "(false && lastRenderedWindowEnd"
+             ]
+            ]
+           ],
+           "waits-for-72px": [
+            "internal/web/static/index.html",
+            [
+             [
+              "isThreadNearBottom(24)",
+              "isThreadNearBottom()"
+             ]
+            ]
+           ],
+           "waits-for-25px": [
+            "internal/web/static/index.html",
+            [
+             [
+              "isThreadNearBottom(24)",
+              "isThreadNearBottom(25)"
+             ]
+            ]
+           ],
+           "shows-at-24px": [
+            "internal/web/static/index.html",
+            [
+             [
+              "isThreadNearBottom(24)",
+              "isThreadNearBottom(23)"
+             ]
+            ]
+           ],
+           "hides-before-the-latest": [
+            "internal/web/static/index.html",
+            [
+             [
+              "isThreadNearBottom(24) && lastRenderedWindowEnd >= loadedMessages.length",
+              "isThreadNearBottom(24)"
+             ]
+            ]
+           ],
+           "covers-a-short-thread": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      || $messagesArea.clientHeight < 120\n",
+              ""
+             ]
+            ]
+           ],
+           "hides-by-width": [
+            "internal/web/static/index.html",
+            [
+             [
+              "$messagesArea.clientHeight < 120",
+              "window.innerWidth < 400"
+             ]
+            ]
+           ],
+           "flashes": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      || (threadShouldFollowBottom && !!pendingBottomScrollFrame)\n",
+              ""
+             ]
+            ]
+           ],
+           "flashes-on-a-small-change": [
+            "internal/web/static/index.html",
+            [
+             [
+              "(threadShouldFollowBottom && !!pendingBottomScrollFrame)",
+              "(threadShouldFollowBottom && !!pendingBottomScrollFrame && !isThreadNearBottom())"
+             ]
+            ]
+           ],
+           "shows-in-search": [
+            "internal/web/static/index.html",
+            [
+             [
+              "hidden = threadSearchMode === 'centered'\n",
+              "hidden = false\n"
+             ]
+            ]
+           ],
+           "gone-after-a-search": [
+            "internal/web/static/index.html",
+            [
+             [
+              "hidden = threadSearchMode === 'centered'\n",
+              "hidden = (window.__searched = window.__searched || threadSearchMode === 'centered')\n"
+             ]
+            ]
+           ],
+           "disabled-after-a-search": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  function syncScrollToLatestButton() {\n",
+              "  function syncScrollToLatestButton() {\n    if (threadSearchMode === 'centered') $scrollToLatestBtn.disabled = true;\n"
+             ]
+            ]
+           ],
+           "ignores-scrolling": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      syncThreadBottomFollowState();\n    }\n    syncScrollToLatestButton();\n",
+              "      syncThreadBottomFollowState();\n    }\n"
+             ]
+            ]
+           ],
+           "ignores-the-window-size": [
+            "internal/web/static/index.html",
+            [
+             [
+              "threadViewportResizeObserver = new ResizeObserver(() => {\n        scheduleThreadBottomScroll();\n        syncScrollToLatestButton();\n",
+              "threadViewportResizeObserver = new ResizeObserver(() => {\n        scheduleThreadBottomScroll();\n"
+             ]
+            ]
+           ],
+           "ignores-late-content": [
+            "internal/web/static/index.html",
+            [
+             [
+              "threadContentResizeObserver = new ResizeObserver(() => {\n        scheduleThreadBottomScroll();\n        syncScrollToLatestButton();\n",
+              "threadContentResizeObserver = new ResizeObserver(() => {\n        scheduleThreadBottomScroll();\n"
+             ]
+            ]
+           ],
+           "stays-while-loading": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    $messagesArea.appendChild(el);\n    syncScrollToLatestButton();\n",
+              "    $messagesArea.appendChild(el);\n"
+             ]
+            ]
+           ],
+           "stays-without-a-conversation": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    $messagesArea.innerHTML = '';\n    syncScrollToLatestButton();\n    clearThreadFeedback();\n",
+              "    $messagesArea.innerHTML = '';\n    clearThreadFeedback();\n"
+             ]
+            ]
+           ],
+           "an-older-page-uses-the-old-place": [
+            "internal/web/static/index.html",
+            [
+             [
+              "        previousAnchor = captureThreadViewportAnchor();\n",
+              ""
+             ],
+             [
+              "    let previousAnchor = null;\n",
+              "    let previousAnchor = older ? captureThreadViewportAnchor() : null;\n"
+             ]
+            ]
+           ],
+           "an-older-page-drops-the-place": [
+            "internal/web/static/index.html",
+            [
+             [
+              "clampThreadRenderWindowStart(anchorIndex - THREAD_RENDER_WINDOW_OVERSCAN)",
+              "clampThreadRenderWindowStart(olderMsgs.length - THREAD_RENDER_WINDOW_OVERSCAN)"
+             ]
+            ]
+           ],
+           "an-older-page-asks-twice": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    renderLoadedMessages({ stickToBottom: true });\n    scrollThreadToBottom(true);\n",
+              "    loadingOlderMessages = false;\n    renderLoadedMessages({ stickToBottom: true });\n    scrollThreadToBottom(true);\n"
+             ]
+            ]
+           ],
+           "a-refresh-uses-the-old-place": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      const previousScrollTop = $messagesArea.scrollTop;\n      const previousScrollHeight = $messagesArea.scrollHeight;\n      const wasNearBottom = showedLatest && (threadShouldFollowBottom || isThreadNearBottom());\n",
+              ""
+             ],
+             [
+              "    let showedLatest = true;\n    try {\n",
+              "    let showedLatest = true;\n    const previousScrollTop = $messagesArea.scrollTop;\n    const previousScrollHeight = $messagesArea.scrollHeight;\n    const wasNearBottom = threadShouldFollowBottom || isThreadNearBottom();\n    try {\n"
+             ]
+            ]
+           ],
+           "every-refresh-follows": [
+            "internal/web/static/index.html",
+            [
+             [
+              "        || (!older && wasNearBottom);",
+              "        || !older;"
+             ]
+            ]
+           ],
+           "no-refresh-follows": [
+            "internal/web/static/index.html",
+            [
+             [
+              "        || (!older && wasNearBottom);",
+              ";"
+             ]
+            ]
+           ],
+           "scrolls-without-drawing": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    renderLoadedMessages({ stickToBottom: true });\n    scrollThreadToBottom(true);\n",
+              "    scrollThreadToBottom(true);\n"
+             ]
+            ]
+           ],
+           "loses-the-keyboard": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if (event.detail !== 0) return;\n",
+              "    return;\n"
+             ]
+            ]
+           ],
+           "follows-the-end-of-a-part": [
+            "internal/web/static/index.html",
+            [
+             [
+              "const wasNearBottom = showedLatest && (threadShouldFollowBottom || isThreadNearBottom());",
+              "const wasNearBottom = threadShouldFollowBottom || isThreadNearBottom();"
+             ]
+            ]
+           ],
+           "holds-after-a-wheel-up": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    threadIgnoreScrollSyncUntil = 0;\n    if (event && event.deltaY < 0",
+              "    if (event && event.deltaY < 0"
+             ]
+            ]
+           ],
+           "keyboard-to-a-disabled-composer": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    if ($composeInput.disabled) {\n      $messagesArea.tabIndex = -1;",
+              "    if (false) {\n      $messagesArea.tabIndex = -1;"
+             ]
+            ]
+           ],
+           "wheel-over-the-button-does-nothing": [
+            "internal/web/static/index.html",
+            [
+             [
+              "    $messagesArea.scrollBy(event.deltaX * unit, event.deltaY * unit);\n",
+              ""
+             ]
+            ]
+           ],
+           "shows-over-a-placeholder": [
+            "internal/web/static/index.html",
+            [
+             [
+              "      || !!$messagesArea.querySelector(':scope > .thread-placeholder')\n",
+              ""
+             ]
+            ]
+           ],
+           "isolated-thread": [
+            "internal/web/static/index.html",
+            [
+             [
+              ".messages-area {\n  flex: 1 1 0%;\n",
+              ".messages-area {\n  isolation: isolate;\n  flex: 1 1 0%;\n"
+             ]
+            ]
+           ],
+           "covers-the-action-bar": [
+            "internal/web/static/index.html",
+            [
+             [
+              "  position: relative;\n  z-index: 15;\n",
+              "  position: relative;\n  z-index: 25;\n"
+             ]
+            ]
+           ]
+          }""")
+          if sys.argv[1] == "list": print(" ".join(V)); raise SystemExit
+          p, edits = V[sys.argv[1]]; s = open(p).read()
+          for a, b in edits:
+              assert s.count(a) == 1; s = s.replace(a, b)
+          open(p, "w").write(s)
+          PY
+          bunx playwright test e2e/scroll-to-bottom.spec.js --retries=0 --reporter=line || { echo "PROBE baseline FAILS, so nothing below would mean anything"; exit 1; }
+          bad=0
+          for v in $(python3 /tmp/v.py list); do
+            git checkout -q HEAD -- internal
+            python3 /tmp/v.py $v || { echo "PROBE $v NOT APPLIED"; bad=1; continue; }
+            if bunx playwright test e2e/scroll-to-bottom.spec.js --retries=0 --reporter=line > /tmp/out 2>&1; then echo "PROBE $v MISSED"; bad=1; else echo "PROBE $v caught: $(sed 's/\x1b\[[0-9;]*[A-Za-z]//g' /tmp/out | grep -E '^ +[0-9]+\) |Error:|^ *(Expected|Received)|^ *> *[0-9]+ ' | cut -c1-140 | tr '\n' ' ' | cut -c1-700)"; fi
+          done
+          [ $bad = 0 ] && echo "PROBE broken=all caught PASS"
+          exit $bad
