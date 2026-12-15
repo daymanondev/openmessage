@@ -1214,6 +1214,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		if msgs == nil {
 			msgs = []*db.Message{}
 		}
+		if conv, err := reads.GetConversation(convID); err == nil && conv != nil {
+			w.Header().Set("X-Display-Protocol", conv.DisplayProtocol)
+		}
 		writeJSON(w, msgs)
 	})
 

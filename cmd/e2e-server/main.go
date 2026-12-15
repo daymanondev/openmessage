@@ -784,6 +784,17 @@ func withPrimaryFixtureProjection(next http.Handler, legacy *db.Store) http.Hand
 			return
 		}
 
+		if id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/conversations/"), "/messages"); ok && r.Method == http.MethodGet {
+			recorder := &responseRecorder{header: make(http.Header), status: http.StatusOK}
+			next.ServeHTTP(recorder, r)
+			// The same label that the conversation list gets below.
+			if conversation, err := legacy.GetConversation(legacyConversationIDForV2(legacy, id)); err == nil && conversation != nil {
+				recorder.header.Set("X-Display-Protocol", conversation.DisplayProtocol)
+			}
+			copyRecordedResponse(w, recorder)
+			return
+		}
+
 		if r.Method != http.MethodGet || (r.URL.Path != "/api/conversations" && r.URL.Path != "/api/search") {
 			next.ServeHTTP(w, r)
 			return
