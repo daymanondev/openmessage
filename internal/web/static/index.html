@@ -1257,6 +1257,50 @@ html, body {
   gap: 6px;
 }
 
+/* An empty strip under the thread. The button hangs above it, so it takes no
+   space from the messages, and it stays below a message's action bar. */
+.scroll-to-latest {
+  position: relative;
+  z-index: 15;
+  flex: none;
+  height: 0;
+}
+
+.scroll-to-latest-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-glass);
+  color: var(--text-primary);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  transform: translateX(-50%);
+  cursor: pointer;
+}
+
+.scroll-to-latest-btn[hidden] {
+  display: none;
+}
+
+.scroll-to-latest-btn:hover,
+.scroll-to-latest-btn:focus-visible {
+  background: var(--bg-elevated);
+  border-color: var(--border-accent);
+  color: var(--accent-strong);
+}
+
+.scroll-to-latest-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
 .messages-area::-webkit-scrollbar { width: 4px; }
 .messages-area::-webkit-scrollbar-track { background: transparent; }
 .messages-area::-webkit-scrollbar-thumb {
@@ -6523,6 +6567,11 @@ body::after {
       <div class="contact-popover" id="contact-popover" hidden role="dialog" aria-label="Contact details"></div>
     </div>
     <div class="messages-area" id="messages-area" style="display:none"></div>
+    <div class="scroll-to-latest">
+      <button type="button" class="scroll-to-latest-btn" id="scroll-to-latest-btn" aria-label="Scroll to latest messages" title="Scroll to latest messages" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </button>
+    </div>
     <div class="compose-accessories" id="compose-accessories">
       <div class="reply-indicator" id="reply-indicator">
         <div class="reply-preview">Replying to <span id="reply-to-name"></span>: <span id="reply-to-text"></span></div>
@@ -6866,6 +6915,7 @@ body::after {
   const $threadSearchResults = document.getElementById('thread-search-results');
   const $contactPopover = document.getElementById('contact-popover');
   const $messagesArea = document.getElementById('messages-area');
+  const $scrollToLatestBtn = document.getElementById('scroll-to-latest-btn');
   const $composeBar = document.getElementById('compose-bar');
   const $composeInput = document.getElementById('compose-input');
   const $composeGifBtn = document.getElementById('compose-gif-btn');
@@ -12723,6 +12773,7 @@ body::after {
     el.className = 'thread-placeholder' + (modifier ? ` ${modifier}` : '');
     el.textContent = message;
     $messagesArea.appendChild(el);
+    syncScrollToLatestButton();
   }
 
   function threadDistanceFromBottom() {
@@ -12733,6 +12784,18 @@ body::after {
   function isThreadNearBottom(threshold = THREAD_BOTTOM_THRESHOLD_PX) {
     if (!$messagesArea || !$messagesArea.clientHeight) return true;
     return threadDistanceFromBottom() <= threshold;
+  }
+
+  // Shown while the end of the thread is out of view. A search result has its own
+  // way back, the search box's clear button. In a very short thread the button
+  // would cover the messages. The resize observers run after every render, so
+  // renders don't need to call this.
+  function syncScrollToLatestButton() {
+    $scrollToLatestBtn.hidden = threadSearchMode === 'centered'
+      || !!$messagesArea.querySelector(':scope > .thread-placeholder')
+      || $messagesArea.clientHeight < 120
+      || (threadShouldFollowBottom && !!pendingBottomScrollFrame)
+      || (isThreadNearBottom(24) && lastRenderedWindowEnd >= loadedMessages.length);
   }
 
   function syncThreadBottomFollowState() {
@@ -12793,6 +12856,7 @@ body::after {
     if (!threadContentResizeObserver) {
       threadContentResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        syncScrollToLatestButton();
       });
     } else {
       threadContentResizeObserver.disconnect();
@@ -12808,6 +12872,7 @@ body::after {
     if (!threadViewportResizeObserver) {
       threadViewportResizeObserver = new ResizeObserver(() => {
         scheduleThreadBottomScroll();
+        syncScrollToLatestButton();
       });
     } else {
       threadViewportResizeObserver.disconnect();
@@ -14370,11 +14435,6 @@ body::after {
     const startedNeedSeq = older ? 0 : threadRefreshNeedSeq;
     const olderBaselineSeq = older ? activeThreadCommittedGeneration : 0;
     const trackPendingLoad = !older;
-    const previousScrollTop = $messagesArea.scrollTop;
-    const previousScrollHeight = $messagesArea.scrollHeight;
-    const previousAnchor = older ? captureThreadViewportAnchor() : null;
-    const previousWindowStart = threadRenderWindowStart;
-    const wasNearBottom = !older && (threadShouldFollowBottom || isThreadNearBottom());
 
     if (older) loadingOlderMessages = true;
     if (trackPendingLoad) activeThreadPendingLoads += 1;
@@ -14392,6 +14452,8 @@ body::after {
     );
 
     const draftsOutcome = { failed: false };
+    let previousAnchor = null;
+    let showedLatest = true;
     try {
       if (reset) {
         const latestRequestSeq = ++threadTimelineSeq;
@@ -14502,10 +14564,10 @@ body::after {
           mergedOlder = pruneMissingLatestTempMessages(mergedOlder, lastLatestThreadMessages);
         }
         loadedMessages = mergedOlder.filter(m => !confirmedDeletedTempMessageIDs.has(messageIDString(m)));
-        if (olderMsgs.length > 0) {
-          threadRenderWindowStart = clampThreadRenderWindowStart(
-            previousWindowStart + Math.max(0, olderMsgs.length - THREAD_RENDER_WINDOW_OVERSCAN)
-          );
+        previousAnchor = captureThreadViewportAnchor();
+        const anchorIndex = loadedMessages.findIndex(m => previousAnchor && messageIDString(m) === previousAnchor.messageID);
+        if (olderMsgs.length > 0 && anchorIndex >= 0) {
+          threadRenderWindowStart = clampThreadRenderWindowStart(anchorIndex - THREAD_RENDER_WINDOW_OVERSCAN);
         }
         hasOlderMessages = olderMsgs.length === MESSAGE_PAGE_SIZE;
       } else {
@@ -14588,6 +14650,8 @@ body::after {
           unmarkRestoredTempPlaceholder(messageIDString(m), latestRequestSeq);
         });
         lastLatestThreadMessages = latestMsgs.slice();
+        // Before the merge, whether the thread as drawn ends at the latest message.
+        showedLatest = lastRenderedWindowEnd >= loadedMessages.length;
         latestKnownTempMessageIDs = new Set([
           ...displayLatestMsgs.filter(isTemporaryOutgoingMessage).map(messageIDString),
         ]);
@@ -14602,6 +14666,12 @@ body::after {
         lastCompletedThreadFetchGeneration = Math.max(lastCompletedThreadFetchGeneration, fetchGeneration);
       }
 
+      // The thread hasn't been redrawn yet, so this is where the reader is now.
+      // They may have scrolled or jumped to the latest message during the load.
+      // The end of a part of the thread isn't the latest message.
+      const previousScrollTop = $messagesArea.scrollTop;
+      const previousScrollHeight = $messagesArea.scrollHeight;
+      const wasNearBottom = showedLatest && (threadShouldFollowBottom || isThreadNearBottom());
       const shouldStickToBottom = (!older && pendingInitialThreadLoad)
         || (!older && pendingForceBottom)
         || (!older && !poll)
@@ -14815,10 +14885,34 @@ body::after {
     }
   }
 
+  $scrollToLatestBtn.addEventListener('click', (event) => {
+    renderLoadedMessages({ stickToBottom: true });
+    scrollThreadToBottom(true);
+    if (event.detail !== 0) return;
+    // The button hides now, so a keyboard user goes on to the composer, or to
+    // the thread when this conversation can't be answered.
+    if ($composeInput.disabled) {
+      $messagesArea.tabIndex = -1;
+      $messagesArea.focus({ preventScroll: true });
+    } else {
+      $composeInput.focus({ preventScroll: true });
+    }
+  });
+
+  // The button sits over the thread but outside it, so it passes a wheel on.
+  $scrollToLatestBtn.addEventListener('wheel', (event) => {
+    if (event.ctrlKey) return;
+    event.preventDefault();
+    noteThreadWheel(event);
+    const unit = event.deltaMode === 1 ? 16 : (event.deltaMode === 2 ? $messagesArea.clientHeight : 1);
+    $messagesArea.scrollBy(event.deltaX * unit, event.deltaY * unit);
+  }, {passive: false});
+
   $messagesArea.addEventListener('scroll', () => {
     if (hasThreadUserScrollIntent() && !shouldIgnoreThreadScrollSync()) {
       syncThreadBottomFollowState();
     }
+    syncScrollToLatestButton();
     if (!activeConvoId || loadingOlderMessages) return;
     if ($messagesArea.scrollTop < 120) {
       if (shiftThreadRenderWindow(-THREAD_RENDER_WINDOW_STEP)) return;
@@ -14832,9 +14926,22 @@ body::after {
     }
   });
 
-  ['wheel', 'touchstart', 'touchmove'].forEach((eventName) => {
+  // A reader's own scroll counts at once, even just after a jump to the latest
+  // message, and one up stops a scroll to the bottom that is still to come.
+  function noteThreadWheel(event) {
+    armThreadUserScrollIntent();
+    threadIgnoreScrollSyncUntil = 0;
+    if (event && event.deltaY < 0 && pendingBottomScrollFrame) {
+      cancelAnimationFrame(pendingBottomScrollFrame);
+      pendingBottomScrollFrame = 0;
+    }
+  }
+
+  $messagesArea.addEventListener('wheel', noteThreadWheel, {passive: true});
+  ['touchstart', 'touchmove'].forEach((eventName) => {
     $messagesArea.addEventListener(eventName, () => {
       armThreadUserScrollIntent();
+      threadIgnoreScrollSyncUntil = 0;
     }, {passive: true});
   });
 
@@ -20119,6 +20226,7 @@ body::after {
     }
     cleanupPDFPreviewURLs($messagesArea);
     $messagesArea.innerHTML = '';
+    syncScrollToLatestButton();
     clearThreadFeedback();
     refreshConversationChrome();
     renderEmptyState();

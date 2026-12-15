@@ -14570,6 +14570,8 @@ test('latest refresh keeps placeholder restored by older-page fetch during draft
 
     // Step 3: Commit the waiting latest refresh; placeholderID must remain visible.
     releaseDrafts();
+    // The refresh leaves the reader at the top, so go back down to see its message.
+    await page.locator('#scroll-to-latest-btn').click();
     await expect(page.locator('#messages-area')).toContainText('Latest waiting on drafts marker');
     await expect(placeholderMsg).toHaveCount(1);
   } finally {
