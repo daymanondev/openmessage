@@ -413,7 +413,9 @@ func (s *Store) RecordOutgoingMessageForWireTmpID(m *Message, wireTmpID, deleteD
 	if err := s.upsertMessageAndIndexTx(tx, m); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = ? WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
+	// The v2 projector records the last day's sends again at every startup, so
+	// an older send must not move its chat back.
+	if _, err := tx.Exec(`UPDATE conversations SET last_message_ts = MAX(last_message_ts, ?) WHERE conversation_id = ?`, m.TimestampMS, m.ConversationID); err != nil {
 		return "", err
 	}
 	if deleteDraftID != "" {

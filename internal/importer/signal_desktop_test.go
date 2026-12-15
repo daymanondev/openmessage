@@ -3,11 +3,13 @@ package importer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maxghenis/openmessage/internal/db"
 )
@@ -338,4 +340,74 @@ func TestSignalDesktopImportKeepsLiveRecencyAndUnread(t *testing.T) {
 	if res2.ConversationsUpdated != 0 {
 		t.Errorf("second import ConversationsUpdated = %d, want 0", res2.ConversationsUpdated)
 	}
+}
+
+// Desktop can list a send before OpenMessage has stored it. A repeating import
+// leaves a new send alone, so OpenMessage's row is the only one; one that
+// OpenMessage never stores comes in later. An import that runs once takes all.
+func TestSignalDesktopImportLeavesNewSendsToOpenMessage(t *testing.T) {
+	const (
+		conversationID = "signal:+15551230001"
+		account        = "+14155550123"
+		sentAt         = int64(1_700_000_000_000)
+	)
+	now := time.UnixMilli(sentAt + 2_000)
+	signalDesktopNow = func() time.Time { return now }
+	t.Cleanup(func() { signalDesktopNow = time.Now })
+	supportDir := stubSignalDesktopExport(t, signalDesktopExport{
+		Conversations: []signalDesktopConversationRow{{ID: "ann", Type: "private", ProfileFullName: "Ann", E164: "+15551230001"}},
+		Messages: []signalDesktopMessageRow{
+			{ID: "1", ConversationID: "ann", Type: "outgoing", Body: "older send", SentAt: sentAt - 60_000},
+			{ID: "2", ConversationID: "ann", Type: "incoming", Body: "new reply", SentAt: sentAt - 1, Source: "+15551230001"},
+			{ID: "3", ConversationID: "ann", Type: "outgoing", Body: "sent here", SentAt: sentAt},
+			{ID: "4", ConversationID: "ann", Type: "outgoing", Body: "sent on the phone", SentAt: sentAt + 1},
+			{ID: "5", ConversationID: "ann", Type: "outgoing", Body: "from a fast clock", SentAt: sentAt + 600_000},
+		},
+	})
+	store, repeats := testStore(t), true
+	importAndCheck := func(step string, want ...string) {
+		t.Helper()
+		result, err := (&SignalDesktop{SupportDir: supportDir, MyAddress: account, SinceMS: -1, LeaveNewSends: repeats}).ImportFromDB(store)
+		if err != nil || len(result.Errors) > 0 {
+			t.Fatalf("%s: %+v, %v", step, result, err)
+		}
+		messages, err := store.GetMessagesByConversation(conversationID, 10)
+		if err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		var got []string
+		for _, message := range slices.Backward(messages) {
+			got = append(got, message.Body)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: messages %q, want %q", step, got, want)
+		}
+	}
+
+	importAndCheck("before the send is stored", "older send", "new reply", "from a fast clock")
+	now = time.UnixMilli(sentAt + 59_999)
+	importAndCheck("just under a minute", "older send", "new reply", "from a fast clock")
+
+	// What the v2 projector stores: no sender, and the confirmation time. The
+	// two copies can have different text, for example after an edit.
+	id := fmt.Sprintf("signal:%d", sentAt)
+	if err := store.RecordOutgoingMessage(&db.Message{
+		MessageID: id, SourceID: fmt.Sprint(sentAt), ConversationID: conversationID, Body: "sent heer",
+		TimestampMS: sentAt + 1_500, Status: "sent", IsFromMe: true, SourcePlatform: "signal",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	importAndCheck("once it is stored", "older send", "new reply", "sent here", "from a fast clock")
+	send, err := store.GetMessageByID(id)
+	if err != nil || send == nil || send.TimestampMS != sentAt || send.SenderNumber != account {
+		t.Fatalf("stored send = %+v, %v; want its send time and %s", send, err, account)
+	}
+
+	now = time.UnixMilli(sentAt + 1 + 60_000)
+	for range 2 {
+		importAndCheck("a minute later", "older send", "new reply", "sent here", "sent on the phone", "from a fast clock")
+	}
+
+	store, repeats, now = testStore(t), false, time.UnixMilli(sentAt+2_000)
+	importAndCheck("an import that runs once", "older send", "new reply", "sent here", "sent on the phone", "from a fast clock")
 }

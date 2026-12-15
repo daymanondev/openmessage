@@ -580,6 +580,64 @@ func TestProjectorStartupReplayPreservesEchoedGoogleAlias(t *testing.T) {
 	}
 }
 
+// Startup records the last day's sends again. A chat with a newer reply must
+// keep its place in the list, and the send must still be stored.
+func TestProjectorStartupReplayKeepsNewerRecency(t *testing.T) {
+	for _, platform := range []struct{ name, accountID, conversationID, remoteID string }{
+		{"signal", signalAccountID, "signal:+15551230000", "1900000200123"},
+		{"whatsapp", whatsappAccountID, "whatsapp:chat", "wa-recency"},
+	} {
+		t.Run(platform.name, func(t *testing.T) {
+			legacy := openLegacyTestStore(t)
+			v2 := openV2TestStore(t)
+			seedLegacyConversation(t, legacy, platform.conversationID, platform.name, false)
+			if _, _, err := MirrorConversation(legacy, v2, platform.conversationID); err != nil {
+				t.Fatal(err)
+			}
+			clock := &projectorTestClock{now: time.UnixMilli(1_900_000_200_000)}
+			outbox := newProjectorTestOutbox(t, v2, clock)
+			confirmedAtMS := enqueueConfirmedProjectorMessage(
+				t, v2, outbox, clock, projectorMessageSeed{
+					OutboxID: "outbox-recency", AccountID: platform.accountID,
+					ConversationID: platform.conversationID, Kind: sqlite.OutboxKindText,
+					LocalMessageID: "local-recency", RequestID: "req-recency",
+					RemoteID: platform.remoteID, Body: "on my way",
+				},
+			)
+			messageID := platform.name + ":" + platform.remoteID
+			replyAtMS := confirmedAtMS + 60_000
+			for _, step := range []struct {
+				name string
+				want int64
+			}{{"send", confirmedAtMS}, {"replay after a reply", replyAtMS}, {"first recorded after a reply", replyAtMS}} {
+				p := Projector{V2Store: v2, Outbox: outbox, Legacy: legacy, Events: &projectorTestEvents{}, Logger: zerolog.Nop(), Now: clock.Now}
+				cursor := newProjectorCursor(confirmedAtMS - 1)
+				if err := p.projectConfirmedSince(context.Background(), &cursor); err != nil {
+					t.Fatalf("%s: %v", step.name, err)
+				}
+				conversation, err := legacy.GetConversation(platform.conversationID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if conversation.LastMessageTS != step.want {
+					t.Fatalf("%s: last message at %d, want %d", step.name, conversation.LastMessageTS, step.want)
+				}
+				if send, err := legacy.GetMessageByID(messageID); err != nil || send == nil || send.Body != "on my way" {
+					t.Fatalf("%s: stored send = %+v, %v", step.name, send, err)
+				}
+				if err := legacy.BumpConversationTimestamp(platform.conversationID, replyAtMS); err != nil {
+					t.Fatal(err)
+				}
+				if step.want == replyAtMS {
+					if err := legacy.DeleteMessageByID(messageID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestProjectorGooglePreUpgradeBareRowCleanupAndProvisionalReassign(t *testing.T) {
 	legacy := openLegacyTestStore(t)
 	v2 := openV2TestStore(t)

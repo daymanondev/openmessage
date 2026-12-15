@@ -57,6 +57,7 @@ var (
 	signalDesktopAddonPathFn   = signalDesktopAddonPath
 	signalDesktopSQLKeyFn      = signalDesktopSQLKey
 	writeSignalDesktopHelperFn = writeSignalDesktopHelper
+	signalDesktopNow           = time.Now
 )
 
 //go:embed signal_desktop_export.cjs
@@ -65,6 +66,10 @@ var signalDesktopExportFS embed.FS
 const (
 	signalDesktopHelperTimeout = 30 * time.Second
 	signalAttachmentPrefix     = "signallocal:"
+	// signalDesktopNewSend is how long LeaveNewSends leaves one to OpenMessage,
+	// which stores its own sends within about 25 seconds: signal-cli has 20 to
+	// confirm one, and the v2 projector checks every 5.
+	signalDesktopNewSend = time.Minute
 )
 
 // SignalDesktop imports historical messages from Signal Desktop's local archive.
@@ -80,6 +85,9 @@ type SignalDesktop struct {
 	// Linux has no periodic full rescan to bring in the rest, so there zero means a full import.
 	// Negative means force a full import.
 	SinceMS int64
+	// LeaveNewSends skips your sends from the last minute. Set it only for an
+	// import that runs again, because nothing else brings them in.
+	LeaveNewSends bool
 }
 
 type signalDesktopExport struct {
@@ -276,6 +284,10 @@ func (s *SignalDesktop) ImportFromDB(store *db.Store) (*ImportResult, error) {
 				existing = canon
 				msg.MessageID = canon.MessageID
 				msg.SourceID = canon.SourceID
+			} else if age := signalDesktopNow().UnixMilli() - msg.TimestampMS; s.LeaveNewSends && age >= 0 && age < signalDesktopNewSend.Milliseconds() {
+				// OpenMessage may be about to store this send. Two rows would
+				// stay two messages, so leave it for a later import.
+				continue
 			}
 		}
 		if existing == nil {
